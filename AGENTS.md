@@ -98,7 +98,7 @@ FastAPI Backend (Python)
 
 **Version strings:** Must stay in sync across `pyproject.toml`, `App.tsx` status bar, `BootScreen.tsx`, and `CHANGELOG.md`.
 
-**Token costs:** Hardcoded `MODEL_PRICING` in `backend/api/token_costs.py`. Unknown models remain explicitly unpriced instead of inheriting a misleading rate.
+**Token costs:** Hardcoded `MODEL_PRICING` in `backend/api/token_costs.py`. Unknown models remain explicitly unpriced instead of inheriting a misleading rate, unless the optional `llm-prices` package (`hermes-hudui[prices]`) lists their published price.
 
 **Sudo collector:** `backend/collectors/sudo.py` mines `state.db` tool-output messages via FTS for sudo command executions, parses `config.yaml` for approval/security settings, and tails `logs/gateway.log` for explicitly approved commands. Outcome classification: `exit_code=-1` + "approval" in error = blocked; password error in output = failed; `exit_code=0` = success.
 
