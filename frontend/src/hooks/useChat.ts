@@ -202,7 +202,7 @@ export function useChat(sessionId: string | null) {
     [sessionId]
   )
 
-  const { messages, status, error, sendMessage, regenerate } = useAiChat({
+  const { messages, status, error, clearError, sendMessage, regenerate } = useAiChat({
     chat,
     experimental_throttle: 16,
   })
@@ -253,6 +253,7 @@ export function useChat(sessionId: string | null) {
     isStreaming: status === 'streaming' || status === 'submitted',
     composerState,
     error: error?.message ?? null,
+    clearError,
     sendMessage: (content: string) =>
       sessionId ? sendMessage({ text: content }) : Promise.resolve(),
     cancelStream,
