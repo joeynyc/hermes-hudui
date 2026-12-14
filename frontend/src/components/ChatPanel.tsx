@@ -9,7 +9,7 @@ import ChatDiagnostics from './chat/ChatDiagnostics'
 export default function ChatPanel() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const { available: chatAvailable, loading: checkingAvailability } = useChatAvailability()
-  const { sessions, loading: loadingSessions, createSession } = useChatSessions()
+  const { sessions, loading: loadingSessions, createSession, refresh: refreshSessions } = useChatSessions()
   const selectedSessionId = activeSessionId ?? sessions[0]?.id ?? null
   const {
     messages,
@@ -137,7 +137,10 @@ export default function ChatPanel() {
             Error: {error}
           </div>
           <button
-            onClick={clearError}
+            onClick={async () => {
+              await refreshSessions()
+              clearError()
+            }}
             className="m-2 px-3 py-1.5 text-[12px] cursor-pointer"
             style={{ background: 'var(--hud-primary)', color: 'var(--hud-bg-deep)' }}
           >

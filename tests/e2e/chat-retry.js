@@ -31,6 +31,7 @@ async function main() {
     const page = await browser.newPage({ serviceWorkers: 'block' })
     const writes = []
     const sends = []
+    let serverSession = session
     let toolRuns = 0
     let pageLoads = 0
 
@@ -54,15 +55,20 @@ async function main() {
         }
         if (/^\/assets\/[\w.-]+$/.test(pathname)) return route.fulfill({ path: path.join(bundle, pathname) })
         if (pathname === '/api/chat/available') return route.fulfill({ json: { available: true } })
-        if (pathname === sessionsURL) return route.fulfill({ json: [session] })
-        if (pathname === `${sessionsURL}/${session.id}/composer`) {
+        if (pathname === sessionsURL) return route.fulfill({ json: serverSession ? [serverSession] : [] })
+        if (pathname === `${sessionsURL}/${serverSession?.id}/composer`) {
           return route.fulfill({ json: { model: 'synthetic', is_streaming: false } })
         }
         return route.fulfill({ status: 404 })
       }
 
       writes.push([request.method(), pathname])
+      if (request.method() === 'POST' && pathname === sessionsURL && serverSession === null) {
+        serverSession = { ...session, id: 'synthetic-restored', title: 'Restored Chat' }
+        return route.fulfill({ json: serverSession })
+      }
       if (request.method() !== 'POST' || pathname !== messageURL) return route.fulfill({ status: 405 })
+      if (serverSession === null) return route.fulfill({ status: 404, json: { detail: 'Session not found' } })
       const body = request.postDataJSON()
       sends.push(body)
       const last = body.messages.at(-1)?.parts[0]?.text
@@ -119,6 +125,20 @@ async function main() {
     assert.equal(toolRuns, 1)
     assert.equal(pageLoads, 1)
     console.log('Chat Retry restored the same composer without reload, resend, or tool replay.')
+
+    // A backend restart drops its session list but leaves browser history intact.
+    serverSession = null
+    await send('Send after the synthetic restart')
+    await page.getByText(/^Error: .*Session not found/).waitFor()
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.getByText('Restored Chat', { exact: true }).waitFor({ timeout: 5000 })
+    await previous.waitFor()
+    assert.equal(await composer.isEnabled(), true)
+    assert.equal(await toolCard.count(), 1)
+    assert.equal(toolRuns, 1)
+    assert.equal(pageLoads, 1)
+    assert.deepEqual(writes.slice(3), [['POST', messageURL], ['POST', sessionsURL]])
+    console.log('Chat Retry also restored saved history after a synthetic session loss.')
   } finally {
     await browser.close()
   }
