@@ -16,6 +16,7 @@ export default function ChatPanel() {
     isStreaming,
     composerState,
     error,
+    clearError,
     sendMessage,
     cancelStream,
     loadComposerState,
@@ -136,7 +137,10 @@ export default function ChatPanel() {
             Error: {error}
           </div>
           <button
-            onClick={refreshSessions}
+            onClick={async () => {
+              await refreshSessions()
+              clearError()
+            }}
             className="m-2 px-3 py-1.5 text-[12px] cursor-pointer"
             style={{ background: 'var(--hud-primary)', color: 'var(--hud-bg-deep)' }}
           >
