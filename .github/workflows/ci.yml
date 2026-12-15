@@ -90,6 +90,13 @@ jobs:
         if: steps.frontend-changes.outputs.source == 'true'
         run: diff -qr frontend/dist backend/static
 
+      - name: Test Chat Retry against the fresh build
+        working-directory: tests/e2e
+        run: |
+          npm ci
+          ./node_modules/.bin/playwright install --with-deps --only-shell chromium
+          node chat-retry.js ../../frontend/dist
+
   package:
     name: Python package
     runs-on: ubuntu-latest
