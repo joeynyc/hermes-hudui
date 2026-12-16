@@ -21,6 +21,11 @@ updates:
           - minor
           - patch
 
+  - package-ecosystem: npm
+    directory: /tests/e2e
+    schedule:
+      interval: monthly
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
