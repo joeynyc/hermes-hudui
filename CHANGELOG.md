@@ -4,6 +4,12 @@ All notable changes to hermes-hudui are documented here.
 
 ## [Unreleased]
 
+### Added
+- **MiniMax providers** — MiniMax and MiniMax China (`minimax`, `minimax-cn`) are now provider choices in Profiles, and the Costs tab prices MiniMax-M3.1-Flash at its own rate ($0.15/$0.60) instead of the MiniMax-M3 rate. MiniMax China requires `MINIMAX_CN_API_KEY` (#77, #103). Thanks @octo-patch.
+
+### Fixed
+- **Session search with punctuation** — searches such as `c++`, `what's`, and `foo-bar` now find matching message content instead of silently returning title matches only, and `%` and `_` match literally in titles. Quoted phrases still match as phrases; `foo*` and `OR` are now treated as plain text rather than search operators (#100). Thanks @alialrikabi313.
+
 ---
 
 ## [0.12.2] — 2026-11-13
