@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -16,6 +17,27 @@ router = APIRouter()
 
 def _db_path() -> Path:
     return Path(default_hermes_dir()) / "state.db"
+
+
+def _like_pattern(text: str) -> str:
+    """Substring LIKE pattern for ``text`` with ``%``, ``_`` and ``\\`` literal."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+# A balanced "..." or a run without whitespace. A quote that has no partner is
+# an ordinary character of its term.
+_FTS_TERM = re.compile(r'"([^"]*)"|((?:[^\s"]|"(?![^"]*"))+)')
+
+
+def _fts_match(text: str) -> str:
+    """Quote each term so FTS5 reads it as a phrase; ``"foo bar"`` stays one term.
+
+    A raw ``c++``, ``what's`` or ``foo-bar`` is a MATCH syntax error (or a
+    column filter), which made content search silently return nothing.
+    """
+    terms = (phrase or term for phrase, term in _FTS_TERM.findall(text))
+    return " ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
 @router.get("/sessions")
@@ -40,12 +62,12 @@ def search_sessions(q: str = Query(..., min_length=1)):
             """
             SELECT id, source, title, started_at, message_count, tool_call_count
             FROM sessions
-            WHERE title LIKE ? AND source != 'tool'
+            WHERE title LIKE ? ESCAPE '\\' AND source != 'tool'
               AND parent_session_id IS NULL
             ORDER BY started_at DESC
             LIMIT 20
             """,
-            (f"%{q}%",),
+            (_like_pattern(q),),
         ).fetchall()
 
         seen_ids = set()
@@ -75,7 +97,7 @@ def search_sessions(q: str = Query(..., min_length=1)):
                 ORDER BY m.timestamp DESC
                 LIMIT 30
                 """,
-                (q,),
+                (_fts_match(q),),
             ).fetchall()
 
             for row in fts_rows:
