@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.cache import clear_cache
 from backend.collectors.providers import collect_providers
 
@@ -86,6 +88,26 @@ def test_providers_warn_when_configured_model_lacks_tool_metadata(tmp_path: Path
     state = collect_providers(str(tmp_path))
 
     assert "Configured model 'claude-text-only' does not advertise tool-call support in models.dev" in state.warnings
+
+
+@pytest.mark.parametrize(
+    ("key_name", "expect_warning"),
+    [("MINIMAX_API_KEY", True), ("MINIMAX_CN_API_KEY", False)],
+)
+def test_providers_minimax_cn_requires_its_own_key(
+    tmp_path: Path, monkeypatch, key_name: str, expect_warning: bool
+) -> None:
+    clear_cache()
+    monkeypatch.setenv("HOME", str(tmp_path))  # ~/.env is also searched for keys
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    monkeypatch.delenv("MINIMAX_CN_API_KEY", raising=False)
+    monkeypatch.setenv(key_name, "sk-minimax")
+    _write_config(tmp_path, "minimax-cn", "MiniMax-M3")
+
+    state = collect_providers(str(tmp_path))
+
+    warning = "No available key or OAuth token for configured provider 'minimax-cn'"
+    assert (warning in state.warnings) is expect_warning
 
 
 def test_providers_recognize_xai_oauth_config_via_xai_api_key(tmp_path: Path, monkeypatch) -> None:

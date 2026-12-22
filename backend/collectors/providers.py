@@ -38,7 +38,7 @@ _PROVIDER_KEYS = {
     "xai-oauth": ("XAI_API_KEY",),
     "zai": ("ZAI_API_KEY",),
     "minimax": ("MINIMAX_API_KEY",),
-    "minimax-cn": ("MINIMAX_CN_API_KEY", "MINIMAX_API_KEY"),
+    "minimax-cn": ("MINIMAX_CN_API_KEY",),
     "nous": ("NOUS_API_KEY",),
 }
 
