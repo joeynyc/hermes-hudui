@@ -41,7 +41,8 @@ hermes-hudui --host 0.0.0.0 --unsafe-allow-remote  # Trusted LAN only
 # 1. Bump version in: pyproject.toml, App.tsx, BootScreen.tsx, CHANGELOG.md
 # 2. Build + deploy static assets:
 ./scripts/build_frontend.sh
-# 3. Stage the HTML with the hashed assets it references, then commit, tag, push:
+# 3. Stage the version bump and the HTML with the hashed assets it references, then commit, tag, push:
+git add pyproject.toml CHANGELOG.md frontend/src/App.tsx frontend/src/components/BootScreen.tsx
 git add -f backend/static/index.html backend/static/assets/ && git commit && git tag v0.X.Y && git push --tags
 # 4. GitHub release:
 gh release create v0.X.Y --title "v0.X.Y" --notes "..."
