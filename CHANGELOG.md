@@ -7,7 +7,18 @@ All notable changes to hermes-hudui are documented here.
 ### Added
 - **MiniMax providers** — MiniMax and MiniMax China (`minimax`, `minimax-cn`) are now provider choices in Profiles, and the Costs tab prices MiniMax-M3.1-Flash at its own rate ($0.15/$0.60) instead of the MiniMax-M3 rate. MiniMax China requires `MINIMAX_CN_API_KEY` (#77, #103). Thanks @octo-patch.
 
+### Security
+- **Frontend dependency advisories** — `cross-spawn` 7.1.2 (Windows-only command and argument injection: GHSA-w3gc-668g-rf8f, GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh) (#89) and `minimatch` 11.0.13 (GHSA-cf2h-pxjq-68xw, build-time only) (#90).
+
+### Performance
+- **Costs endpoint** — `GET /api/token-costs` builds only the ten most expensive sessions instead of building and sorting all of them. In a synthetic 10,000-session benchmark, p95 latency dropped from 204 ms to 130 ms; small databases may see less benefit (#86).
+
+### Changed
+- **Frontend dependencies** — AI SDK (`ai` 7.1.5, `@ai-sdk/react` 4.0.201), Vite 8.4.2, `@vitejs/plugin-react` 6.3.1, ESLint 10.17.0, typescript-eslint 8.75.0 (#90, #92, #98).
+- **CI** — `github/codeql-action` 4.39.6 (#87) and Playwright 1.66.0 for the browser tests (#97).
+
 ### Fixed
+- **Chat Retry after a stream error** — Retry now brings back the message composer so the conversation can continue, without resending the failed prompt or replaying a tool (#93).
 - **Session search with punctuation** — searches such as `c++`, `what's`, and `foo-bar` now find matching message content instead of silently returning title matches only, and `%` and `_` match literally in titles. Quoted phrases still match as phrases; `foo*` and `OR` are now treated as plain text rather than search operators (#100). Thanks @alialrikabi313.
 
 ---
