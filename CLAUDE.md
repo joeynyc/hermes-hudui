@@ -40,10 +40,18 @@ hermes-hudui --hermes-dir /path      # Override ~/.hermes/ location
 # 1. Bump version in: pyproject.toml, App.tsx, BootScreen.tsx, CHANGELOG.md
 # 2. Build + deploy static assets:
 ./scripts/build_frontend.sh
-# 3. Stage the version bump and the HTML with the hashed assets it references, then commit, tag, push:
+# 3. Commit the version bump and the HTML with the hashed assets it references on a release branch, then open a PR (main is protected):
+git switch -c release/v0.X.Y
 git add pyproject.toml CHANGELOG.md frontend/src/App.tsx frontend/src/components/BootScreen.tsx
-git add -f backend/static/index.html backend/static/assets/ && git commit && git tag v0.X.Y && git push --tags
-# 4. GitHub release:
+git add -f backend/static/index.html backend/static/assets/
+git commit -m "release: prepare v0.X.Y"
+git push -u origin release/v0.X.Y
+gh pr create --base main --fill
+# 4. Once CI is green, squash-merge, then tag the merged commit on main (not the release branch):
+gh pr merge release/v0.X.Y --squash
+git switch main && git pull --ff-only
+git tag v0.X.Y && git push origin v0.X.Y
+# 5. GitHub release:
 gh release create v0.X.Y --title "v0.X.Y" --notes "..."
 ```
 
