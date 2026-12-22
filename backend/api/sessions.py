@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -24,13 +25,19 @@ def _like_pattern(text: str) -> str:
     return f"%{escaped}%"
 
 
+# A balanced "..." or a run without whitespace. A quote that has no partner is
+# an ordinary character of its term.
+_FTS_TERM = re.compile(r'"([^"]*)"|((?:[^\s"]|"(?![^"]*"))+)')
+
+
 def _fts_match(text: str) -> str:
-    """Quote each whitespace-separated term so FTS5 reads it as a phrase.
+    """Quote each term so FTS5 reads it as a phrase; ``"foo bar"`` stays one term.
 
     A raw ``c++``, ``what's`` or ``foo-bar`` is a MATCH syntax error (or a
     column filter), which made content search silently return nothing.
     """
-    return " ".join('"' + term.replace('"', '""') + '"' for term in text.split())
+    terms = (phrase or term for phrase, term in _FTS_TERM.findall(text))
+    return " ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
 @router.get("/sessions")

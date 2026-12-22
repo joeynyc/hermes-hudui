@@ -69,6 +69,30 @@ def test_content_search_survives_fts_syntax_characters(state_db, query: str) -> 
     assert _ids(search_sessions(query)) == {"s1"}
 
 
+def test_quoted_phrase_stays_one_phrase(state_db) -> None:
+    _add_session(state_db, "s1", "Untitled", "foo-bar baz")
+    _add_session(state_db, "s2", "Untitled", "foo and bar apart")
+
+    assert _ids(search_sessions('"foo bar"')) == {"s1"}
+    assert _ids(search_sessions("foo bar")) == {"s1", "s2"}
+
+
+def test_quoted_phrase_combines_with_other_terms(state_db) -> None:
+    _add_session(state_db, "s1", "Untitled", "c++ build of foo bar")
+    _add_session(state_db, "s2", "Untitled", "foo bar in rust")
+    _add_session(state_db, "s3", "Untitled", "c++ with foo and bar apart")
+
+    assert _ids(search_sessions('c++ "foo bar"')) == {"s1"}
+
+
+@pytest.mark.parametrize("query", ['"foo bar', 'foo bar"', 'foo "bar', '"foo" "bar'])
+def test_unmatched_quote_is_searched_as_plain_terms(state_db, query: str) -> None:
+    _add_session(state_db, "s1", "Untitled", "foo and bar apart")
+    _add_session(state_db, "s2", "Untitled", "only foo")
+
+    assert _ids(search_sessions(query)) == {"s1"}
+
+
 def test_title_search_treats_percent_literally(state_db) -> None:
     _add_session(state_db, "s1", "Cut costs by 100% this year")
     _add_session(state_db, "s2", "100 ways to cook rice")
