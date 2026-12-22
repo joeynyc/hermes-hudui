@@ -4,6 +4,10 @@ All notable changes to hermes-hudui are documented here.
 
 ## [Unreleased]
 
+---
+
+## [0.13.0] — 2026-12-22
+
 ### Added
 - **MiniMax providers** — MiniMax and MiniMax China (`minimax`, `minimax-cn`) are now provider choices in Profiles, and the Costs tab prices MiniMax-M3.1-Flash at its own rate ($0.15/$0.60) instead of the MiniMax-M3 rate. MiniMax China requires `MINIMAX_CN_API_KEY` (#77, #103). Thanks @octo-patch.
 
@@ -14,12 +18,19 @@ All notable changes to hermes-hudui are documented here.
 - **Costs endpoint** — `GET /api/token-costs` builds only the ten most expensive sessions instead of building and sorting all of them. In a synthetic 10,000-session benchmark, p95 latency dropped from 204 ms to 130 ms; small databases may see less benefit (#86).
 
 ### Changed
-- **Frontend dependencies** — AI SDK (`ai` 7.1.5, `@ai-sdk/react` 4.0.201), Vite 8.4.2, `@vitejs/plugin-react` 6.3.1, ESLint 10.17.0, typescript-eslint 8.75.0 (#90, #92, #98).
+- **Frontend dependencies** — AI SDK (`ai` 7.1.5, `@ai-sdk/react` 4.0.201), Vite 8.4.2, `@vitejs/plugin-react` 6.3.1, ESLint 10.17.0, typescript-eslint 8.75.0 (#90, #92, #98). `backend/static` is rebuilt so the packaged wheel ships these versions.
 - **CI** — `github/codeql-action` 4.39.6 (#87) and Playwright 1.66.0 for the browser tests (#97).
 
 ### Fixed
 - **Chat Retry after a stream error** — Retry now brings back the message composer so the conversation can continue, without resending the failed prompt or replaying a tool (#93).
 - **Session search with punctuation** — searches such as `c++`, `what's`, and `foo-bar` now find matching message content instead of silently returning title matches only, and `%` and `_` match literally in titles. Quoted phrases still match as phrases; `foo*` and `OR` are now treated as plain text rather than search operators (#100). Thanks @alialrikabi313.
+
+### Verification
+- `pytest` (212 passed)
+- `cd frontend && npm run lint` (0 errors) and `npm run build`
+- `npm audit --audit-level=high` (passes; 1 moderate `semver` advisory remains)
+- `node tests/e2e/chat-retry.js frontend/dist` (passes)
+- `diff -qr frontend/dist backend/static` (in sync); packaged server serves the rebuilt bundle reporting v0.13.0
 
 ---
 
