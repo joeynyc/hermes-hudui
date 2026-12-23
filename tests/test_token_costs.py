@@ -2,6 +2,11 @@ import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from types import SimpleNamespace
+
+import pytest
+
+from backend.api import token_costs
 from backend.api.token_costs import _SONNET_5_STANDARD, _get_pricing, get_token_costs
 
 
@@ -458,3 +463,70 @@ def test_token_costs_replaces_low_costs_and_preserves_cutoff_ties(
         "tie-second",
         "tie-third",
     ]
+
+
+class _FakeLlmPrices:
+    """Stands in for the optional llm-prices package."""
+
+    def __init__(self, rows: dict) -> None:
+        self.rows = rows
+        self.asked: list[str] = []
+
+    def lookup(self, model: str):
+        self.asked.append(model)
+        return self.rows.get(model)
+
+
+def _published_row(**overrides):
+    row = dict(
+        model="moonshotai/kimi-k2", input=0.57, output=2.30, cache_read=None,
+        cache_write={}, checked="2026-12-07",
+    )
+    row.update(overrides)
+    return SimpleNamespace(**row)
+
+
+def test_unlisted_model_stays_unpriced_without_llm_prices(monkeypatch) -> None:
+    monkeypatch.setattr(token_costs, "_llm_prices", None)
+    pricing, matched = _get_pricing("openrouter/moonshotai/kimi-k2")
+    assert matched == "unpriced (openrouter/moonshotai/kimi-k2)"
+    assert pricing["input"] == 0.0
+
+
+def test_unlisted_model_is_priced_from_llm_prices(monkeypatch) -> None:
+    fake = _FakeLlmPrices({"moonshotai/kimi-k2": _published_row()})
+    monkeypatch.setattr(token_costs, "_llm_prices", fake)
+    pricing, matched = _get_pricing("openrouter/moonshotai/kimi-k2")
+    assert matched == "moonshotai/kimi-k2 (llm-prices 2026-12-07)"
+    assert pricing == {
+        "input": 0.57, "output": 2.30, "cache_read": 0.57,
+        "cache_write": 0.57, "reasoning": 0.57,
+    }
+
+
+def test_llm_prices_cache_rates_and_listed_models_win(monkeypatch) -> None:
+    fake = _FakeLlmPrices({
+        "mistral-large-latest": _published_row(
+            model="mistral-large-4", input=0.7, output=2.1, cache_read=0.07,
+            cache_write={"5m": 0.875, "1h": 1.4},
+        ),
+    })
+    monkeypatch.setattr(token_costs, "_llm_prices", fake)
+    pricing, matched = _get_pricing("mistral-large-latest")
+    assert matched == "mistral-large-4 (llm-prices 2026-12-07)"
+    assert pricing["cache_read"] == 0.07 and pricing["cache_write"] == 0.875
+
+    # The hand-maintained table, local models and small models never reach it.
+    fake.asked.clear()
+    assert _get_pricing("claude-sonnet-5")[1] == "claude-sonnet-5"
+    assert _get_pricing("google/gemma-3-27b")[1] == "local (free)"
+    assert _get_pricing("phi-3-mini-4b")[1] == "local (free)"
+    assert fake.asked == []
+
+
+def test_real_llm_prices_table_prices_an_unlisted_model(monkeypatch) -> None:
+    llm_prices = pytest.importorskip("llm_prices")
+    monkeypatch.setattr(token_costs, "_llm_prices", llm_prices)
+    pricing, matched = _get_pricing("openrouter/moonshotai/kimi-k2")
+    assert "(llm-prices " in matched
+    assert pricing["input"] > 0 and pricing["output"] > 0

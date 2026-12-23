@@ -10,6 +10,11 @@ from fastapi import APIRouter
 
 from backend.collectors.utils import default_hermes_dir
 
+try:  # optional: pip install "hermes-hudui[prices]"
+    import llm_prices as _llm_prices
+except ImportError:
+    _llm_prices = None
+
 try:
     router = APIRouter()
 except TypeError:
@@ -176,6 +181,37 @@ def _normalize_claude_version(model: str) -> str:
     return re.sub(r"(?<=\d)\.(?=\d)", "-", model)
 
 
+def _published_pricing(model: str) -> tuple[dict, str] | None:
+    """Price a model MODEL_PRICING does not list from the optional llm-prices table.
+
+    llm-prices ships dated list prices with the official pricing page each row was
+    read from, in the same USD-per-1M units. Returns None when it is not installed
+    or does not know the model, so the caller keeps its unpriced ($0) default.
+    """
+    if _llm_prices is None:
+        return None
+    for candidate in dict.fromkeys((model, model.split("/", 1)[-1], model.rsplit("/", 1)[-1])):
+        try:
+            price = _llm_prices.lookup(candidate)
+        except Exception:
+            price = None
+        if price is not None and price.input is not None and price.output is not None:
+            break
+    else:
+        return None
+    writes = dict(price.cache_write or {})
+    cache_write = writes.get("5m", min(writes.values()) if writes else price.input)
+    cache_read = price.cache_read if price.cache_read is not None else price.input
+    pricing = {
+        "input": price.input,
+        "output": price.output,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "reasoning": price.input,
+    }
+    return pricing, f"{price.model} (llm-prices {price.checked})"
+
+
 def _get_pricing(model: str | None) -> tuple[dict, str]:
     """Return (pricing_dict, matched_key) for a model."""
     if not model:
@@ -194,6 +230,9 @@ def _get_pricing(model: str | None) -> tuple[dict, str]:
         return _FREE, "local (free)"
     if _SMALL_MODEL_RE.search(lower_model):
         return _FREE, "local (free)"
+    published = _published_pricing(lower_model)
+    if published is not None:
+        return published
     return DEFAULT_PRICING, f"unpriced ({model})"
 
 
