@@ -16,10 +16,10 @@ PATTERNS: list[tuple[str, str, str, re.Pattern[str]]] = [
     ("github_token", "critical", "[REDACTED_GITHUB_TOKEN]", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b")),
     ("aws_key", "critical", "[REDACTED_AWS_KEY]", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("ssh_key", "critical", "[REDACTED_SSH_KEY]", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL)),
-    ("email", "medium", "[REDACTED_EMAIL]", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-    ("env_var", "high", "[REDACTED_ENV_VALUE]", re.compile(r"\b[A-Z][A-Z0-9_]{2,}\s*=\s*[^\s'\"]{8,}")),
     ("basic_auth_url", "high", "[REDACTED_URL]", re.compile(r"https?://[^/\s:@]+:[^/\s:@]+@[^\s]+")),
     ("tokenized_url", "high", "[REDACTED_URL]", re.compile(r"https?://[^\s]+[?&](?:token|key|secret|auth|signature)=[^\s&]+", re.IGNORECASE)),
+    ("email", "medium", "[REDACTED_EMAIL]", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("env_var", "high", "[REDACTED_ENV_VALUE]", re.compile(r"\b[A-Z][A-Z0-9_]{2,}\s*=\s*[^\s'\"]{8,}")),
     ("local_path", "medium", "[REDACTED_LOCAL_PATH]", re.compile(r"(?:/Users|/home|/var/folders|/tmp)/[A-Za-z0-9._/-]+")),
 ]
 
@@ -37,8 +37,7 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
     findings: list[RedactionFinding] = []
     counters: dict[str, int] = {}
     for kind, severity, base_replacement, pattern in PATTERNS:
-        matches = list(pattern.finditer(redacted))
-        for match in matches:
+        def _replace(match: re.Match[str], kind=kind, severity=severity, base_replacement=base_replacement) -> str:
             counters[kind] = counters.get(kind, 0) + 1
             replacement = f"{base_replacement[:-1]}_{counters[kind]}]"
             preview = match.group(0)
@@ -50,7 +49,9 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
                 preview=preview[:80],
                 replacement=replacement,
             ))
-            redacted = redacted.replace(preview, replacement)
+            return replacement
+
+        redacted = pattern.sub(_replace, redacted)
     return redacted, findings
 
 
