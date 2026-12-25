@@ -58,3 +58,22 @@ def test_apply_manual_redactions_replaces_exact_values_in_preview_fields() -> No
     assert redacted.run.redaction_status == "manual_override"
     assert redacted.events[0].summary.startswith("[REDACTED_CUSTOM_INTENT]")
     assert any(finding.type == "custom" and not finding.auto_redacted for finding in redacted.redactions)
+
+
+def test_scan_text_redacts_urls_before_emails_and_numbers_repeated_matches_per_span() -> None:
+    from backend.services.replay_redactor import _scan_text
+
+    text = (
+        "Contact alice@example.com or alice@example.com and "
+        "https://user:secretpass@api.example.com/v1?token=secret123"
+    )
+    redacted, findings = _scan_text(text, "events[0].summary")
+
+    assert "user" not in redacted
+    assert "secretpass" not in redacted
+    assert "alice@example.com" not in redacted
+    assert (
+        redacted
+        == "Contact [REDACTED_EMAIL_1] or [REDACTED_EMAIL_2] and [REDACTED_URL_1]"
+    )
+    assert all(f.replacement in redacted for f in findings)
