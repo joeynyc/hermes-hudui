@@ -11,9 +11,10 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
 from .models import (
@@ -35,59 +36,44 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 _WARNING_RE = re.compile(r"^⚠")
 
 
-def _last_message_id() -> int:
-    """Return the newest message id in state.db, or 0 when it cannot be read.
-
-    0 makes ``_emit_tool_events`` send the whole session: repeating old tool
-    calls is better than losing the current ones.
-    """
-    db_path = Path(default_hermes_dir()).resolve() / "state.db"
-    try:
-        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=1)
-        try:
-            return conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
-        finally:
-            conn.close()
-    except Exception:
-        return 0
-
-
 def _emit_tool_events(
-    streamer: "ChatStreamer",
-    hermes_session_id: str,
-    after_id: int = 0,
-    resumed_session_id: str | None = None,
+    streamer: "ChatStreamer", hermes_session_id: str, history: Sequence[dict] = ()
 ) -> None:
-    """Emit SSE events for the session's tool calls and reasoning newer than ``after_id``.
+    """Emit the hermes session's tool calls and reasoning that the page does not show yet.
 
-    Context compression copies earlier messages under new ids, into the same
-    session or a new one. The copies keep their timestamp, so a row that shares
-    it with an old row of this conversation is not from the current turn.
+    ``history`` is the page's own copy of the conversation (AI SDK UI messages).
+    Each item in it cancels out one identical item from state.db, so anything
+    the page missed or cannot match is sent, at worst a second time.
     """
+    shown: defaultdict[tuple, list] = defaultdict(list)
+    for message in history:
+        for part in message.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "reasoning":
+                shown[("reasoning",)].append(part.get("text"))
+            elif part.get("state") == "output-available":
+                shown[(part.get("type"), part.get("toolCallId"))].append(
+                    part.get("input")
+                )
+
+    def already_shown(key: tuple, value: object) -> bool:
+        if value not in shown[key]:
+            return False
+        shown[key].remove(value)
+        return True
+
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages AS m
+                """SELECT tool_calls, reasoning FROM messages
                    WHERE session_id = ?
-                     AND id > ?
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
-                     AND NOT EXISTS (
-                         SELECT 1 FROM messages AS old
-                         WHERE old.session_id IN (?, ?)
-                           AND old.timestamp = m.timestamp
-                           AND old.id <= ?
-                     )
                    ORDER BY timestamp ASC""",
-                (
-                    hermes_session_id,
-                    after_id,
-                    hermes_session_id,
-                    resumed_session_id,
-                    after_id,
-                ),
+                (hermes_session_id,),
             ).fetchall()
         finally:
             conn.close()
@@ -100,7 +86,11 @@ def _emit_tool_events(
     emitted_reasoning: set[str] = set()
     for row in rows:
         reasoning = row["reasoning"]
-        if reasoning and reasoning not in emitted_reasoning:
+        if (
+            reasoning
+            and not already_shown(("reasoning",), reasoning)
+            and reasoning not in emitted_reasoning
+        ):
             streamer.emit_reasoning(reasoning)
             emitted_reasoning.add(reasoning)
 
@@ -119,6 +109,8 @@ def _emit_tool_events(
                         args = json.loads(fn.get("arguments", "{}"))
                     except Exception:
                         args = {}
+                    if already_shown((f"tool-{name}", tool_id), args):
+                        continue
                     streamer.emit_tool_start(tool_id, name, args)
                     streamer.emit_tool_end(tool_id)
             except Exception:
@@ -283,8 +275,12 @@ class ChatEngine:
         self,
         session_id: str,
         content: str,
+        history: Sequence[dict] = (),
     ) -> ChatStreamer:
-        """Send a message using hermes chat -q -Q and stream stdout."""
+        """Send a message using hermes chat -q -Q and stream stdout.
+
+        ``history`` holds the messages the page already shows.
+        """
         streamer = ChatStreamer()
         run_id = str(uuid.uuid4())
         with self._state_lock:
@@ -297,6 +293,10 @@ class ChatEngine:
             previous_streamer = self._streamers.get(session_id)
             previous_process = self._processes.get(session_id)
             self._streamers[session_id] = streamer
+
+            if not session.hermes_session_id:
+                session.history_start = len(history)
+            history = history[session.history_start :]
 
             # Update session stats
             session.message_count += 1
@@ -322,9 +322,8 @@ class ChatEngine:
             cmd.extend(["--profile", session.profile])
         if session.model:
             cmd.extend(["-m", session.model])
-        resumed_session_id = session.hermes_session_id
-        if resumed_session_id:
-            cmd.extend(["--resume", resumed_session_id])
+        if session.hermes_session_id:
+            cmd.extend(["--resume", session.hermes_session_id])
         # Tag as tool source so it doesn't clutter user session list
         cmd.extend(["--source", "tool"])
 
@@ -350,9 +349,6 @@ class ChatEngine:
         def run_subprocess():
             process: subprocess.Popen | None = None
             try:
-                # Must be read before hermes starts, so none of this turn's rows
-                # are mistaken for old ones. A new session has no old rows.
-                after_id = _last_message_id() if resumed_session_id else 0
                 process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -480,9 +476,7 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(
-                        streamer, hermes_session_id, after_id, resumed_session_id
-                    )
+                    _emit_tool_events(streamer, hermes_session_id, history)
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")

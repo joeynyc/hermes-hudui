@@ -199,7 +199,9 @@ def send_and_stream(
         content = f"[Respond in {lang_name}] {content}"
 
     try:
-        streamer = chat_engine.send_message(session_id, content)
+        streamer = chat_engine.send_message(
+            session_id, content, request.messages[:-1]
+        )
     except ChatNotAvailableError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:

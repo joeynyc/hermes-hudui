@@ -72,6 +72,8 @@ class ChatSession:
     profile: Optional[str] = None
     model: Optional[str] = None
     hermes_session_id: Optional[str] = None
+    # How many of the page's messages are older than the hermes session
+    history_start: int = 0
     title: Optional[str] = None
     created_at: datetime = field(default_factory=datetime.now)
     last_activity: datetime = field(default_factory=datetime.now)
