@@ -34,20 +34,128 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 # Hermes system warning lines (context compression, etc.) — not part of the model response
 _WARNING_RE = re.compile(r"^⚠")
 
+# First Hermes release whose `chat` command has `--format stream-json`
+_STREAM_JSON_SINCE = (0, 21, 4)
+_VERSION_RE = re.compile(r"Hermes Agent v(\d+)\.(\d+)\.(\d+)")
 
-def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
-    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events."""
+
+def _supports_stream_json(version_output: str) -> bool:
+    """Whether this ``hermes --version`` output is from a CLI that can stream JSON."""
+    m = _VERSION_RE.search(version_output)
+    return bool(m) and tuple(map(int, m.groups())) >= _STREAM_JSON_SINCE
+
+
+class _LiveTurn:
+    """Turn the CLI's stream-json events into chat events while Hermes works.
+
+    Tool events only tell *when* to look: the cards come from state.db, where
+    Hermes saves the calls before running them, so a live card is the same one
+    that a finished turn shows.
+    """
+
+    def __init__(self, streamer: "ChatStreamer"):
+        self.streamer = streamer
+        self.started_at = time.time()
+        self.session_id = ""
+        self.error = ""
+        self.sent_rows: set[tuple] = set()
+        self.sent_reasoning: set[str] = set()
+        self._text: list[str] = []
+        self._in_text = False
+        self._running: list[tuple[str, str]] = []  # (id, name) of unfinished cards
+
+    def handle(self, raw_line: bytes) -> bool:
+        """Process one output line and return whether it added answer text."""
+        try:
+            event = json.loads(raw_line)
+        except ValueError:
+            return False  # e.g. a startup notice, which Hermes prints as plain text
+        if not isinstance(event, dict):
+            return False
+        kind = event.get("type")
+        if kind == "text":
+            return self._add_text(str(event.get("text") or ""))
+        if kind == "system":
+            self.session_id = str(event.get("session_id") or "")
+        elif kind == "tool_use" and self.session_id:
+            _emit_tool_events(
+                self.streamer, self.session_id, live=self, since=self.started_at
+            )
+        elif kind == "tool_result":
+            self._finish_tool(event.get("tool_call_id"), event.get("name"))
+        elif kind == "result":
+            return self._finish(event)
+        return False
+
+    def _add_text(self, text: str) -> bool:
+        if not self._in_text:
+            text = text.lstrip()
+            if not text:
+                return False
+            self.finish_tools()
+            self._in_text = True
+        self._text.append(text)
+        self.streamer.emit_token(text)
+        return True
+
+    def _finish(self, result: dict) -> bool:
+        final = str(result.get("text") or "").strip()
+        if not final:
+            if result.get("error"):
+                self.error = f"Error: {result['error']}"
+            return False
+        streamed = "".join("".join(self._text).split())
+        if streamed.endswith("".join(final.split())):
+            return False
+        # The provider cannot stream, or a plugin rewrote the answer afterwards.
+        return self._add_text(f"\n\n{final}")
+
+    def start_tool(self, tool_id: str, name: str) -> None:
+        self._running.append((tool_id, name))
+
+    def _finish_tool(self, tool_id: str | None, name: str | None) -> None:
+        # Older Hermes versions send no id: take the oldest unfinished call by name.
+        for call in self._running:
+            if tool_id == call[0] or (not tool_id and name == call[1]):
+                self._running.remove(call)
+                self.streamer.emit_tool_end(call[0])
+                return
+
+    def finish_tools(self) -> None:
+        """Finish cards that got no result event, such as a blocked call."""
+        for tool_id, _name in self._running:
+            self.streamer.emit_tool_end(tool_id)
+        self._running.clear()
+
+    def next_block(self) -> None:
+        """Prepare for a reasoning block or tool cards."""
+        self.finish_tools()
+        self._in_text = False
+
+
+def _emit_tool_events(
+    streamer: "ChatStreamer",
+    hermes_session_id: str,
+    live: _LiveTurn | None = None,
+    since: float = 0,
+) -> None:
+    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events.
+
+    With ``live``, rows it has already sent are skipped. ``since`` limits the
+    query to rows saved while the turn runs, whose tools are still unfinished.
+    """
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages
+                """SELECT timestamp, tool_calls, reasoning FROM messages
                    WHERE session_id = ?
+                     AND timestamp >= ?
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
                    ORDER BY timestamp ASC""",
-                (hermes_session_id,),
+                (hermes_session_id, since),
             ).fetchall()
         finally:
             conn.close()
@@ -57,8 +165,16 @@ def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
     # Emit every distinct reasoning block in timestamp order (interleaved with
     # tool calls), not just the first — multi-step agents write reasoning per
     # message. The set guards against a row's reasoning appearing more than once.
-    emitted_reasoning: set[str] = set()
+    emitted_reasoning: set[str] = live.sent_reasoning if live else set()
     for row in rows:
+        if live:
+            # Context compression can copy a row, but keeps its timestamp.
+            key = (row["timestamp"], row["tool_calls"], row["reasoning"])
+            if key in live.sent_rows:
+                continue
+            live.sent_rows.add(key)
+            live.next_block()
+
         reasoning = row["reasoning"]
         if reasoning and reasoning not in emitted_reasoning:
             streamer.emit_reasoning(reasoning)
@@ -80,7 +196,10 @@ def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
                     except Exception:
                         args = {}
                     streamer.emit_tool_start(tool_id, name, args)
-                    streamer.emit_tool_end(tool_id)
+                    if since:
+                        live.start_tool(tool_id, name)
+                    else:
+                        streamer.emit_tool_end(tool_id)
             except Exception:
                 pass
 
@@ -92,7 +211,7 @@ class ChatNotAvailableError(Exception):
 
 
 class ChatEngine:
-    """Chat engine using hermes CLI subprocess with -q (query) and -Q (quiet) flags."""
+    """Chat engine running one hermes CLI subprocess per message."""
 
     _instance: Optional["ChatEngine"] = None
     _lock = threading.Lock()
@@ -117,6 +236,7 @@ class ChatEngine:
         self._state_lock = threading.RLock()
         self._initialized = True
         self._hermes_path = shutil.which("hermes")
+        self._stream_json = False
         self._cli_available = self._check_cli()
 
     def _check_cli(self) -> bool:
@@ -126,6 +246,9 @@ class ChatEngine:
         try:
             result = subprocess.run(
                 [self._hermes_path, "--version"], capture_output=True, timeout=5
+            )
+            self._stream_json = _supports_stream_json(
+                result.stdout.decode("utf-8", errors="replace")
             )
             return result.returncode == 0
         except Exception:
@@ -244,7 +367,11 @@ class ChatEngine:
         session_id: str,
         content: str,
     ) -> ChatStreamer:
-        """Send a message using hermes chat -q -Q and stream stdout."""
+        """Send a message using hermes chat -q and stream stdout.
+
+        -Q alone prints the answer only once the whole turn is over, so a CLI
+        that supports it is asked for JSON events instead.
+        """
         streamer = ChatStreamer()
         run_id = str(uuid.uuid4())
         with self._state_lock:
@@ -286,6 +413,9 @@ class ChatEngine:
             cmd.extend(["--resume", session.hermes_session_id])
         # Tag as tool source so it doesn't clutter user session list
         cmd.extend(["--source", "tool"])
+        live = _LiveTurn(streamer) if self._stream_json else None
+        if live:
+            cmd.extend(["--format", "stream-json"])
 
         def _is_decoration_line(line: str) -> bool:
             """Check if a line is CLI decoration (box drawing, headers)."""
@@ -358,8 +488,21 @@ class ChatEngine:
                 stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
                 stderr_thread.start()
 
+                def _mark_streaming() -> None:
+                    with self._state_lock:
+                        state = self._run_state.get(session_id)
+                        if state and state.get("run_id") == run_id:
+                            if state.get("first_token_at") is None:
+                                state["first_token_at"] = time.monotonic()
+                            state["status"] = "streaming"
+
                 def _process_line(raw_line: bytes) -> None:
                     nonlocal started_content, in_warning_block
+                    if live:
+                        if live.handle(raw_line):
+                            _mark_streaming()
+                        return
+
                     text = raw_line.decode("utf-8", errors="replace")
                     stripped = text.strip()
 
@@ -389,12 +532,7 @@ class ChatEngine:
                         return
 
                     started_content = True
-                    with self._state_lock:
-                        state = self._run_state.get(session_id)
-                        if state and state.get("run_id") == run_id:
-                            if state.get("first_token_at") is None:
-                                state["first_token_at"] = time.monotonic()
-                            state["status"] = "streaming"
+                    _mark_streaming()
                     streamer.emit_token(text)
 
                 while True:
@@ -423,6 +561,15 @@ class ChatEngine:
                 process.wait()
                 stderr_thread.join(timeout=2)
 
+                if live:
+                    live.finish_tools()
+                    if live.error:
+                        stderr_lines.append(live.error)
+                    if process.returncode == 2 and not live.session_id:
+                        # Downgraded since the HUD started: the CLI refused the
+                        # option before doing anything. Use plain -Q from now on.
+                        self._stream_json = False
+
                 hermes_session_id = (
                     captured_session_id[0] if captured_session_id else None
                 )
@@ -436,7 +583,7 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id)
+                    _emit_tool_events(streamer, hermes_session_id, live=live)
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")
