@@ -47,15 +47,15 @@ def _broadcasts(monkeypatch, *writes: tuple[float, str]) -> list[tuple[float, se
     return sent
 
 
-def test_change_during_throttle_is_announced_once_when_it_ends(monkeypatch) -> None:
+def test_follow_up_is_announced_at_once_and_later_changes_when_due(monkeypatch) -> None:
     writes = [(at, "cron/jobs.json") for at in (0.0, 1.0, 2.0, 4.0)]
-    assert _broadcasts(monkeypatch, *writes) == [(0.0, {"cron"}), (5.0, {"cron"})]
+    assert [at for at, _ in _broadcasts(monkeypatch, *writes)] == [0.0, 1.0, 5.0]
 
 
 def test_held_change_does_not_wait_for_other_data_types(monkeypatch) -> None:
-    writes = [(0.0, "cron/jobs.json"), (1.0, "cron/jobs.json"), (3.0, "skills/a/SKILL.md")]
+    writes = [(at, "cron/jobs.json") for at in (0.0, 1.0, 2.0)] + [(3.0, "skills/a/SKILL.md")]
     assert _broadcasts(monkeypatch, *writes) == [
-        (0.0, {"cron"}), (3.0, {"skills"}), (5.0, {"cron"}),
+        (0.0, {"cron"}), (1.0, {"cron"}), (3.0, {"skills"}), (5.0, {"cron"}),
     ]
 
 

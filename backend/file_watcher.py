@@ -167,7 +167,7 @@ class FileWatcherService:
         self._task: asyncio.Task | None = None
         self._on_change: Callable[[list[str], Path], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._last_broadcast: dict[str, float] = {}
+        self._next_broadcast: dict[str, float] = {}
         # Changes made too soon after a broadcast: data type -> a changed file
         self._held: dict[str, Path] = {}
         self._held_task: asyncio.Task | None = None
@@ -260,8 +260,7 @@ class FileWatcherService:
 
     def _remaining(self, data_type: str) -> float:
         """Seconds until this data type may be broadcast again."""
-        last = self._last_broadcast.get(data_type, float("-inf"))
-        return last + MIN_BROADCAST_INTERVAL - time.monotonic()
+        return self._next_broadcast.get(data_type, float("-inf")) - time.monotonic()
 
     async def _throttle(
         self, data_types: set[str], files: list[Path], kept: dict[str, Path]
@@ -270,20 +269,30 @@ class FileWatcherService:
         if any(self._remaining(dt) <= 0 for dt in data_types):
             await self._broadcast(data_types, files)
             return
+        # One early follow-up; it uses up the next interval, so the rate stays.
+        if any(self._remaining(dt) <= MIN_BROADCAST_INTERVAL for dt in kept):
+            await self._broadcast(set(kept), files)
+            return
         self._held.update(kept)
         if self._held and (self._held_task is None or self._held_task.done()):
             self._held_task = asyncio.create_task(self._broadcast_held())
 
     async def _broadcast_held(self) -> None:
         while self._held:
-            await asyncio.sleep(min(map(self._remaining, self._held)))
-            due = {dt: path for dt, path in self._held.items() if self._remaining(dt) <= 0}
+            await asyncio.sleep(min(map(self._remaining, self._held)) - MIN_BROADCAST_INTERVAL)
+            due = {
+                dt: path for dt, path in self._held.items()
+                if self._remaining(dt) <= MIN_BROADCAST_INTERVAL
+            }
             if due:
                 await self._broadcast(set(due), list(dict.fromkeys(due.values())))
 
     async def _broadcast(self, data_types: set[str], files: list[Path]) -> None:
         for data_type in data_types:
-            self._last_broadcast[data_type] = time.monotonic()
+            now = time.monotonic()
+            self._next_broadcast[data_type] = (
+                max(now, self._next_broadcast.get(data_type, now)) + MIN_BROADCAST_INTERVAL
+            )
             self._held.pop(data_type, None)
         await self._handle_changes(data_types, files)
 
