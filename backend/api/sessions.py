@@ -45,74 +45,74 @@ def get_sessions():
     return to_dict(collect_sessions())
 
 
-# Content search shows the 30 newest matching messages. It first tries to find
-# them among this many of the most recently inserted hits.
+# Content search returns the newest 30 hits. It looks for them among this many
+# recently inserted messages (at most 5% of all) before reading every hit.
 _CONTENT_LIMIT = 30
-_RECENT_HITS = 5000
-
-# CROSS JOIN keeps the hits as the outer loop.
-_CONTENT_ROWS = """
-    SELECT m.session_id, m.content, m.timestamp,
-           s.title, s.source, s.started_at, s.message_count
-    FROM ({hits}) hits
-    CROSS JOIN messages m ON m.rowid = hits.id
-    CROSS JOIN sessions s ON s.id = m.session_id
-    WHERE s.source != 'tool' AND s.parent_session_id IS NULL
-    ORDER BY m.timestamp DESC, m.rowid
-    LIMIT ?
-"""
-_ROWS_FOR_IDS = _CONTENT_ROWS.format(hits="SELECT value AS id FROM json_each(?)")
-_ROWS_FOR_MATCH = _CONTENT_ROWS.format(
-    hits="SELECT rowid AS id FROM messages_fts WHERE messages_fts MATCH ?"
-)
+_RECENT_MESSAGES = 5000
+_MAX_EARLIER = 100
 
 
-def _newer_message_before(conn: sqlite3.Connection, rowid: int, timestamp: float) -> bool:
-    """Whether a message inserted before ``rowid`` is dated ``timestamp`` or later.
+def _content_rows(
+    conn: sqlite3.Connection, match: str, only: str = "", *params: int
+) -> list[sqlite3.Row]:
+    """The newest messages matching ``match``, limited to hits that satisfy ``only``."""
+    return conn.execute(
+        f"""
+        SELECT m.session_id, m.content, m.timestamp,
+               s.title, s.source, s.started_at, s.message_count
+        FROM messages_fts
+        CROSS JOIN messages m ON messages_fts.rowid = m.rowid
+        CROSS JOIN sessions s ON m.session_id = s.id
+        WHERE messages_fts MATCH ? {only} AND s.source != 'tool'
+          AND s.parent_session_id IS NULL
+        ORDER BY m.timestamp DESC, m.rowid
+        LIMIT {_CONTENT_LIMIT}
+        """,
+        (match, *params),
+    ).fetchall()
 
-    One seek per session in Hermes' (session_id, timestamp) index. Answers True
-    when that index is missing, because checking would mean reading every message.
+
+def _earlier_messages(conn: sqlite3.Connection, rowid: int, timestamp: float) -> list[int] | None:
+    """Messages up to ``rowid`` dated ``timestamp`` or later; None if too many to list.
+
+    Takes one seek per session in Hermes' (session_id, timestamp) index. Also
+    None without that index, because it would mean reading every message.
     """
     index = conn.execute("PRAGMA index_info(idx_messages_session)")
     if [column["name"] for column in index] != ["session_id", "timestamp"]:
-        return True
-    return conn.execute(
+        return None
+    found = conn.execute(
         """
-        SELECT 1
+        SELECT m.rowid
         FROM sessions s
         CROSS JOIN messages m INDEXED BY idx_messages_session
           ON m.session_id = s.id
-        WHERE m.timestamp >= ? AND m.rowid < ?
-        LIMIT 1
+        WHERE m.timestamp >= ? AND m.rowid <= ?
+        LIMIT ?
         """,
-        (timestamp, rowid),
-    ).fetchone() is not None
+        (timestamp, rowid, _MAX_EARLIER + 1),
+    ).fetchall()
+    return None if len(found) > _MAX_EARLIER else [row[0] for row in found]
 
 
 def _newest_content_rows(conn: sqlite3.Connection, match: str) -> list[sqlite3.Row]:
     """The newest messages matching ``match``, without joining every hit of a common word."""
     conn.execute("BEGIN")  # the queries below must see the same snapshot
-    # One JSON row: fetching thousands of ids one by one trades the GIL for each
-    # and slows parallel searches down.
-    count, oldest, ids = conn.execute(
-        """
-        SELECT COUNT(*), MIN(id), json_group_array(id)
-        FROM (SELECT rowid AS id FROM messages_fts WHERE messages_fts MATCH ?
-              ORDER BY rowid DESC LIMIT ?)
-        """,
-        (match, _RECENT_HITS),
-    ).fetchone()
-    rows = conn.execute(_ROWS_FOR_IDS, (ids, _CONTENT_LIMIT)).fetchall()
-    if count < _RECENT_HITS:
-        return rows  # that was every hit
-
-    # Insertion order is nearly, not strictly, timestamp order. The rows stand
-    # only if no earlier message could displace the oldest of them.
-    if len(rows) == _CONTENT_LIMIT:
-        cutoff = rows[-1]["timestamp"]
-        if cutoff is not None and not _newer_message_before(conn, oldest, cutoff):
-            return rows
-    return conn.execute(_ROWS_FOR_MATCH, (match, _CONTENT_LIMIT)).fetchall()
+    newest = conn.execute("SELECT MAX(rowid) FROM messages").fetchone()[0] or 0
+    start = newest - min(_RECENT_MESSAGES, newest // 20)
+    rows = _content_rows(conn, match, "AND messages_fts.rowid > ?", start)
+    if len(rows) == _CONTENT_LIMIT and rows[-1]["timestamp"] is not None:
+        # Insertion order is nearly, not strictly, timestamp order: add earlier
+        # hits dated late enough to belong here.
+        earlier = _earlier_messages(conn, start, rows[-1]["timestamp"])
+        if earlier is not None:
+            if earlier:
+                ids = ",".join(map(str, earlier))
+                rows = _content_rows(conn, match, f"AND messages_fts.rowid IN ({ids})") + rows
+                # Stable, so equal timestamps stay in insertion order.
+                rows.sort(key=lambda row: row["timestamp"], reverse=True)
+            return rows[:_CONTENT_LIMIT]
+    return _content_rows(conn, match)
 
 
 @router.get("/sessions/search")
