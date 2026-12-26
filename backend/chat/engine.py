@@ -458,6 +458,11 @@ class ChatEngine:
 
         return streamer
 
+    def owns_run(self, session_id: str, streamer: ChatStreamer) -> bool:
+        """Return whether this streamer's run is still the session's active one."""
+        with self._state_lock:
+            return self._streamers.get(session_id) is streamer
+
     def cancel_stream(
         self, session_id: str, expected_streamer: ChatStreamer | None = None
     ) -> bool:

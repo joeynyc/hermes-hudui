@@ -1,10 +1,14 @@
 import asyncio
+import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -356,3 +360,275 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
 
     assert chunks[-1] == "data: [DONE]\n\n"
     assert fake_engine.cancelled == []
+
+
+class PipeProcess(FakeProcess):
+    """Silent like a thinking Hermes until it finishes or is terminated."""
+
+    def __init__(self):
+        super().__init__()
+        self._exited = threading.Event()
+        self.stdout = SimpleNamespace(read1=self._read)
+        self.stderr = self._stderr()
+        self._output = []
+
+    def _read(self, _size):
+        self._exited.wait(timeout=5)
+        return self._output.pop(0) if self._output else b""
+
+    def _stderr(self):
+        self._exited.wait(timeout=5)
+        if not self.terminated:
+            yield b"session_id: hermes-kept\n"
+
+    def finish(self):
+        self._output = [b"late ", b"answer\n"]
+        self._exited.set()
+
+    def terminate(self):
+        super().terminate()
+        self._exited.set()
+
+
+class Page:
+    """An open HUD page's /ws connection."""
+
+    async def accept(self):
+        pass
+
+
+class DroppedStream:
+    """One chat over the real SSE route and engine, with a fake CLI and clock."""
+
+    def __init__(self, monkeypatch):
+        import backend.api.chat as chat_api
+        import backend.websocket_manager as ws_module
+
+        self.api = chat_api
+        self.now = 1000.0
+        self.processes = []
+        self.commands = []
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        self.engine = fresh_engine(monkeypatch)
+        self.ws = ws_module.WebSocketManager()
+        self.page = Page()
+        self.streams = []
+
+        def popen(cmd, **_kwargs):
+            self.commands.append(cmd)
+            self.processes.append(PipeProcess())
+            return self.processes[-1]
+
+        monkeypatch.setattr("backend.chat.engine.subprocess.Popen", popen)
+        monkeypatch.setattr("backend.chat.streamer._HEARTBEAT_INTERVAL_S", 0.01)
+        monkeypatch.setattr(ws_module, "time", clock)
+        monkeypatch.setattr(chat_api, "time", clock)
+        monkeypatch.setattr(chat_api, "chat_engine", self.engine)
+        monkeypatch.setattr(chat_api, "ws_manager", self.ws)
+        monkeypatch.setattr(chat_api, "_ABANDON_POLL_S", 0.005)
+        monkeypatch.setattr(chat_api, "_abandon_checks", set())
+        self.session = self.engine.create_session()
+
+    async def open(self, spec_version="2.3"):
+        """Send a message; return the function that drops its connection."""
+        request = self.api.AISDKSendRequest(
+            messages=[{"role": "user", "parts": [{"type": "text", "text": "hi"}]}]
+        )
+        count = len(self.processes)
+        response = await asyncio.to_thread(
+            self.api.send_and_stream, self.session.id, request
+        )
+        gone = asyncio.Event()
+        sent = []
+
+        async def receive():
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if gone.is_set() and spec_version == "2.4":
+                raise OSError("client disconnected")
+            sent.append(message)
+
+        scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+        stream = asyncio.create_task(response(scope, receive, send))
+        self.streams.append(stream)
+        await self.until(lambda: sent and len(self.processes) > count)
+        process = self.processes[-1]
+        await self.until(
+            lambda: self.engine._processes.get(self.session.id) is process
+        )
+
+        async def drop():
+            gone.set()
+            await asyncio.wait([stream], timeout=2)
+            assert stream.done()
+            stream.exception()  # ASGI 2.4 servers get ClientDisconnect
+
+        return drop
+
+    def run(self, scenario):
+        async def scenario_then_finish():
+            await scenario()
+            for process in self.processes:
+                process.finish()
+            await asyncio.wait(self.streams, timeout=2)
+            await self.until(lambda: not self.api._abandon_checks)
+
+        asyncio.run(scenario_then_finish())
+
+    async def advance(self, seconds):
+        self.now += seconds
+        await asyncio.sleep(0.05)  # several polls
+
+    @staticmethod
+    async def until(condition):
+        deadline = time.monotonic() + 2
+        while not condition():
+            assert time.monotonic() < deadline, "condition not reached"
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_silent_run_is_terminated_after_its_browser_is_gone(monkeypatch, spec_version):
+    chat = DroppedStream(monkeypatch)
+
+    async def scenario():
+        await chat.ws.connect(chat.page)
+        drop = await chat.open(spec_version)
+        await chat.ws.disconnect(chat.page)
+        await drop()
+        await chat.advance(chat.api._ABANDON_GRACE_S - 1)
+        assert not chat.processes[0].terminated
+        await chat.advance(1)
+        await chat.until(lambda: chat.processes[0].terminated)
+
+    chat.run(scenario)
+
+
+def test_run_survives_a_reload_and_keeps_its_hermes_session(monkeypatch):
+    chat = DroppedStream(monkeypatch)
+
+    async def scenario():
+        await chat.ws.connect(chat.page)
+        drop = await chat.open()
+        await chat.ws.disconnect(chat.page)
+        await drop()
+        await chat.advance(chat.api._ABANDON_GRACE_S - 1)
+        await chat.ws.connect(chat.page)
+        await chat.advance(3600)
+        assert not chat.processes[0].terminated
+
+        chat.processes[0].finish()
+        # The check must end with the run, not at the end of the grace period.
+        await chat.until(lambda: not chat.api._abandon_checks)
+        assert chat.engine.get_composer_state(chat.session.id).status == "complete"
+
+        await chat.open()
+        assert chat.commands[1][chat.commands[1].index("--resume") + 1] == "hermes-kept"
+
+    chat.run(scenario)
+
+
+def test_grace_period_restarts_when_a_page_connects_and_leaves(monkeypatch):
+    chat = DroppedStream(monkeypatch)
+
+    async def scenario():
+        drop = await chat.open()
+        await drop()
+        await chat.advance(chat.api._ABANDON_GRACE_S - 1)
+        # Shorter than one poll, so only the disconnect time can reveal it.
+        await chat.ws.connect(chat.page)
+        await chat.ws.disconnect(chat.page)
+        await chat.advance(chat.api._ABANDON_GRACE_S - 1)
+        assert not chat.processes[0].terminated
+        await chat.advance(1)
+        await chat.until(lambda: chat.processes[0].terminated)
+
+    chat.run(scenario)
+
+
+def test_connected_client_without_a_page_is_never_abandoned(monkeypatch):
+    chat = DroppedStream(monkeypatch)
+
+    async def scenario():
+        await chat.open()
+        await chat.advance(3600)
+        assert not chat.processes[0].terminated
+
+    chat.run(scenario)
+
+
+def test_abandon_cleanup_cannot_kill_a_newer_run(monkeypatch):
+    chat = DroppedStream(monkeypatch)
+    run_in_threadpool = chat.api.run_in_threadpool
+    cleanups = []
+
+    async def newer_run_wins_the_race(func, *args, **kwargs):
+        await chat.open()
+        cleanups.append(await run_in_threadpool(func, *args, **kwargs))
+
+    monkeypatch.setattr(chat.api, "run_in_threadpool", newer_run_wins_the_race)
+
+    async def scenario():
+        drop = await chat.open()
+        await drop()
+        await chat.advance(chat.api._ABANDON_GRACE_S)
+        await chat.until(lambda: cleanups)
+        assert cleanups == [False]
+        assert chat.processes[0].terminated
+        assert not chat.processes[1].terminated
+
+    chat.run(scenario)
+
+
+def test_stop_ends_a_dropped_run_without_waiting(monkeypatch):
+    chat = DroppedStream(monkeypatch)
+
+    async def scenario():
+        await chat.ws.connect(chat.page)
+        drop = await chat.open()
+        await drop()
+        chat.api.cancel_stream(chat.session.id)
+        assert chat.processes[0].terminated
+        await chat.until(lambda: not chat.api._abandon_checks)
+
+    chat.run(scenario)
+
+
+def test_forced_server_stop_leaves_no_hermes_process(tmp_path):
+    hermes = tmp_path / "hermes"
+    hermes.write_text('#!/bin/sh\n[ "$1" = --version ] || exec sleep 30\n')
+    hermes.chmod(0o755)
+    script = """
+import asyncio, time
+from backend.main import app, chat_engine, lifespan
+
+async def serve():
+    server = lifespan(app)
+    await server.__aenter__()
+    session = chat_engine.create_session()
+    chat_engine.send_message(session.id, "hi")
+    while session.id not in chat_engine._processes:
+        time.sleep(0.01)
+    print(chat_engine._processes[session.id].pid, flush=True)
+    raise KeyboardInterrupt  # uvicorn's second Ctrl+C: no lifespan shutdown
+
+asyncio.run(serve())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    pid = int(result.stdout)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
