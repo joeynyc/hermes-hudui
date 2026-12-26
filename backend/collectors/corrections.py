@@ -107,21 +107,51 @@ def _extract_session_corrections(hermes_dir: str) -> list[Correction]:
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
 
         conditions = " OR ".join("m.content LIKE ?" for _ in SESSION_KEYWORDS)
-        params = [f"%{kw}%" for kw in SESSION_KEYWORDS]
-        cursor.execute(f"""
-            SELECT m.content, m.timestamp, s.title
-            FROM messages m
-            JOIN sessions s ON m.session_id = s.id
-            WHERE m.role = 'user'
-            AND ({conditions})
-            ORDER BY m.timestamp DESC
-            LIMIT 20
-        """, params)
+        keywords = [f"%{kw}%" for kw in SESSION_KEYWORDS]
 
-        for row in cursor.fetchall():
+        def newest_matches(tables: str, bounds: str, *values: float) -> list[sqlite3.Row]:
+            # CROSS JOIN makes SQLite read the tables in the order given.
+            return conn.execute(f"""
+                SELECT m.id, m.content, m.timestamp, s.title
+                FROM {tables} ON m.session_id = s.id
+                WHERE {bounds}
+                AND m.role = 'user'
+                AND ({conditions})
+                ORDER BY m.timestamp DESC, m.id
+                LIMIT 20
+            """, [*values, *keywords]).fetchall()
+
+        def newest_first(row: sqlite3.Row) -> tuple[float, int]:
+            return -(row["timestamp"] or 0), row["id"]
+
+        # Timestamps have no index of their own, so read back from the newest
+        # id in growing steps until there are 20 matches.
+        conn.execute("BEGIN")  # all reads must see the same messages
+        unread = conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
+        step = 1000
+        rows: list[sqlite3.Row] = []
+        while unread > 0 and len(rows) < 20:
+            rows += newest_matches(
+                "messages m CROSS JOIN sessions s",
+                "m.id > ? AND m.id <= ?", unread - step, unread,
+            )
+            unread -= step
+            step *= 2
+        rows = sorted(rows, key=newest_first)[:20]
+
+        # An unread id can still have a newer timestamp than one of these 20.
+        # The (session_id, timestamp) index finds those; the + keeps SQLite
+        # from picking an index on id instead.
+        if unread > 0:
+            rows += newest_matches(
+                "sessions s CROSS JOIN messages m",
+                "m.timestamp >= ? AND +m.id <= ?", rows[-1]["timestamp"] or 0, unread,
+            )
+            rows = sorted(rows, key=newest_first)[:20]
+
+        for row in rows:
             try:
                 content = safe_get(row, "content", "") or ""
                 if len(content) < 10 or len(content) > 2000:
