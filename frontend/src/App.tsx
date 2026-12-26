@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useCallback, useMemo, useEffect } from 'react'
+import { lazy, memo, Suspense, useState, useCallback, useDeferredValue, useMemo, useEffect, useLayoutEffect, useRef } from 'react'
 import { ThemeProvider } from './hooks/useTheme'
 import { useWebSocket } from './hooks/useWebSocket'
 import TopBar, { type TabId, TABS } from './components/TopBar'
@@ -34,7 +34,8 @@ function PanelFallback() {
   )
 }
 
-function TabContent({ tab }: { tab: TabId }) {
+// memo: App re-renders on every WebSocket message and tab click; the panel on screen must not
+const TabContent = memo(function TabContent({ tab }: { tab: TabId }) {
   switch (tab) {
     case 'dashboard': return <DashboardPanel />
     case 'memory': return <MemoryPanel />
@@ -57,7 +58,7 @@ function TabContent({ tab }: { tab: TabId }) {
     case 'plugins': return <PluginsPanel />
     default: return <DashboardPanel />
   }
-}
+})
 
 // Grid layout per tab — responsive: 1 col on mobile, full on desktop
 const GRID_CLASS: Record<TabId, string> = {
@@ -85,6 +86,31 @@ const GRID_CLASS: Record<TabId, string> = {
 export default function App() {
   const { t } = useI18n()
   const [activeTab, setActiveTab] = useState<TabId>('dashboard')
+  // The tab whose content is on screen. It trails activeTab until the panel's chunk has loaded:
+  // committing the Suspense fallback instead would make React hold the panel back for 300 ms.
+  const shownTab = useDeferredValue(activeTab)
+  const switching = shownTab !== activeTab
+
+  // Slow chunk: drop the old panel (and its polling) and show the loading text meanwhile
+  const [slowSwitch, setSlowSwitch] = useState(false)
+  useEffect(() => {
+    if (!switching) return
+    const timer = setTimeout(() => setSlowSwitch(true), 150)
+    return () => {
+      clearTimeout(timer)
+      setSlowSwitch(false)
+    }
+  }, [switching])
+
+  // A tab opened for the first time starts at the top, not at the previous tab's scroll position
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const openedTabs = useRef(new Set<TabId>(['dashboard']))
+  useLayoutEffect(() => {
+    if (openedTabs.current.has(shownTab)) return
+    openedTabs.current.add(shownTab)
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [shownTab])
+
   const [booted, setBooted] = useState(() => {
     return sessionStorage.getItem('hud-booted') === 'true'
   })
@@ -128,6 +154,8 @@ export default function App() {
     return () => window.removeEventListener('hud:navigate', handler)
   }, [])
 
+  const content = switching && slowSwitch ? <PanelFallback /> : <TabContent tab={shownTab} />
+
   return (
     <ThemeProvider>
       {!booted && <BootScreen onComplete={handleBootComplete} />}
@@ -140,19 +168,19 @@ export default function App() {
       <TopBar activeTab={activeTab} onTabChange={setActiveTab} />
 
       {/* Chat tab: fixed-height, no page scroll — message thread scrolls internally */}
-      {activeTab === 'chat' ? (
+      {shownTab === 'chat' ? (
         <div style={{ flex: '1 1 0', height: 0, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
           <div className="p-2 h-full">
             <Suspense fallback={<PanelFallback />}>
-              <TabContent tab={activeTab} />
+              {content}
             </Suspense>
           </div>
         </div>
       ) : (
-        <div className="overflow-y-auto" style={{ flex: '1 1 0', height: 0, minHeight: 0 }}>
-          <div className={`grid gap-2 p-2 ${GRID_CLASS[activeTab]}`}>
+        <div ref={scrollRef} className="overflow-y-auto" style={{ flex: '1 1 0', height: 0, minHeight: 0 }}>
+          <div className={`grid gap-2 p-2 ${GRID_CLASS[shownTab]}`}>
             <Suspense fallback={<PanelFallback />}>
-              <TabContent tab={activeTab} />
+              {content}
             </Suspense>
           </div>
         </div>
