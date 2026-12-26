@@ -27,13 +27,14 @@ async function main() {
     })
     await page.routeWebSocket('**/*', socket => socket.close())
 
-    // The first request for each reply and for the markdown renderer is lost.
+    // The first request for each reply and for the renderer's stylesheet is lost.
+    // (A lost script is the easier case: Vite passes that failure through.)
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname === '/') return route.fulfill({ path: path.join(bundle, 'index.html') })
       const key = url.pathname
-      if ((replies[key] || /MessageBubble.*\.js$/.test(key)) && !dropped.has(key)) {
+      if ((replies[key] || /MessageBubble.*\.css$/.test(key)) && !dropped.has(key)) {
         dropped.add(key)
         return route.abort('connectionreset')
       }
@@ -53,7 +54,7 @@ async function main() {
     await page.getByRole('button', { name: /Synthetic Session/ }).click()
     await page.getByText('**synthetic answer**', { exact: true }).waitFor()
     await page.getByRole('button', { name: /Close$/i }).click()
-    console.log('Sessions recovered; the transcript opened as plain text without its renderer.')
+    console.log('Sessions recovered; the transcript opened as plain text without the renderer.')
 
     await openTab('skills')
     await page.getByRole('button', { name: /first/ }).click()

@@ -30,10 +30,11 @@ function useMessageBubble(tabReady: boolean) {
   const [component, setComponent] = useState<MessageRenderer | null>(null)
   useEffect(() => {
     if (!tabReady) return
-    import('./chat/MessageBubble').then(
-      m => setComponent(() => m.default),
-      () => setComponent(() => PlainMessage),
-    )
+    // A separate catch: Vite wraps the first then(), so a failure handler passed
+    // to it would miss a failed download of the chunk's stylesheet.
+    import('./chat/MessageBubble')
+      .then(m => setComponent(() => m.default))
+      .catch(() => setComponent(() => PlainMessage))
   }, [tabReady])
   return component
 }
