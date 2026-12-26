@@ -1,8 +1,12 @@
+import json
+import re
 from datetime import datetime
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
+
+import pytest
 
 from backend.collectors.models import SessionInfo
-from backend.services.replay_normalizer import normalize_session, replay_id_for_session
+from backend.services.replay_normalizer import _extract_test_counts, normalize_session, replay_id_for_session
 
 
 def _session() -> SessionInfo:
@@ -214,3 +218,66 @@ def test_normalize_session_adds_git_diff_summary_when_project_path_is_known(tmp_
     assert artifact.title == "Git diff summary"
     assert "1 file changed" in artifact.content
     assert {"modified_file", "generated_file"}.issubset(artifact_types)
+
+
+def test_normalize_session_probes_each_git_root_once_until_first_dirty(tmp_path, monkeypatch) -> None:
+    clean, slow, dirty, later = (tmp_path / name for name in ("clean", "slow", "dirty", "later"))
+    nested = clean / "vendor" / "nested"
+    for repo in (clean, nested, slow, dirty, later):
+        (repo / ".git").mkdir(parents=True)
+        (repo / "src").mkdir()
+    probes = []
+
+    def fake_run(cmd, **kwargs):
+        probes.append((cmd[1], kwargs["cwd"]))
+        if kwargs["cwd"] == str(slow):
+            raise TimeoutExpired(cmd, 2)
+        changed = kwargs["cwd"] in {str(dirty), str(later)}
+        return CompletedProcess(cmd, 0, stdout="?? new.py\n" if changed and cmd[1] == "status" else "", stderr="")
+
+    monkeypatch.setattr("backend.services.replay_normalizer.subprocess.run", fake_run)
+
+    paths = [tmp_path / "plain" / "notes.txt"]
+    for repo in (clean, nested, slow, clean, dirty, later):
+        paths += [repo, *(repo / "src" / f"{index}.py" for index in range(5)), repo / "gone" / "deep" / "x.py"]
+    calls = [{"function": {"name": "read_file", "arguments": {"path": str(path)}}} for path in paths]
+    detail = normalize_session(
+        _session(),
+        [{"id": 1, "role": "assistant", "content": "", "timestamp": 101, "tool_calls": json.dumps(calls)}],
+    )
+
+    assert probes == [
+        ("status", str(clean)),
+        ("diff", str(clean)),
+        ("status", str(nested)),
+        ("diff", str(nested)),
+        ("status", str(slow)),
+        ("status", str(dirty)),
+        ("diff", str(dirty)),
+    ]
+    assert [artifact.path for artifact in detail.artifacts if artifact.type == "git_diff"] == [str(dirty)]
+    assert detail.run.counts.files_changed == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "12 passed, 3 failed",
+        "0012\n passed 7\t\tfailed",
+        "v1.25 passed",
+        "x9 passed 8 passed",
+        "1 2 3 failed",
+        "12passed 4 failedover",
+        "٣٤ passed ५ failed",
+        "²5 passed",
+        "9" * 3000 + " passed",
+        "9" * 3000 + "x 5 failed",
+        "9" * 3000,
+    ],
+)
+def test_test_counts_match_whole_digit_runs(text) -> None:
+    def first_count(word):
+        match = re.search(rf"(\d+)\s+{word}", text)
+        return int(match.group(1)) if match else None
+
+    assert _extract_test_counts(text) == (first_count("passed"), first_count("failed"))
