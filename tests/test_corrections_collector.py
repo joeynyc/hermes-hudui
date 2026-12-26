@@ -1,25 +1,29 @@
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from backend.collectors import corrections
 from backend.collectors.corrections import _extract_session_corrections
 
 BASE = 1_700_000_000
 
 
-def _make_state_db(home: Path, messages: list[tuple], *, index: bool = True) -> None:
+def _make_state_db(
+    home: Path, messages: list[tuple], *, index: bool = True, timestamp: str = "REAL NOT NULL",
+) -> None:
     """Create state.db; ids follow the order of (role, content, timestamp)."""
     conn = sqlite3.connect(home / "state.db")
     conn.executescript(
-        """
+        f"""
         CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT);
         CREATE TABLE messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,
             role TEXT NOT NULL,
             content TEXT,
-            timestamp REAL NOT NULL
+            timestamp {timestamp}
         );
         INSERT INTO sessions VALUES ('s0', 'first'), ('s1', NULL);
         """
@@ -60,6 +64,53 @@ def test_new_id_with_old_timestamp_is_dropped(tmp_path):
     _make_state_db(tmp_path, messages)
 
     assert _details(tmp_path) == [f"actually {i:05}" for i in range(2999, 2979, -1)]
+
+
+def test_missing_timestamps_come_last_and_are_not_lost(tmp_path):
+    # NULLs on both sides of the 5 dated ones, across the first read's edge.
+    messages = [("user", f"actually {i:05}", None) for i in range(3000)]
+    for i in (1, 2, 1000, 1500, 2999):
+        messages[i] = ("user", f"actually {i:05}", BASE + i)
+    _make_state_db(tmp_path, messages, timestamp="REAL")
+
+    dated = {2999, 1500, 1000, 2, 1}
+    undated = [i for i in range(3000) if i not in dated][:15]
+    found = [f"actually {i:05}" for i in (2999, 1500, 1000, 2, 1, *undated)]
+    assert _details(tmp_path) == found
+
+
+@pytest.mark.parametrize("index", [True, False])
+def test_messages_against_time_order_cost_about_one_scan(tmp_path, monkeypatch, index):
+    # Ids run against time, so nearly every message is a late one. Looking all
+    # of them up through the index costs several times a plain scan.
+    messages = [
+        ("user", f"actually {i:05}" if i % 25 == 0 else "deploy the server", BASE - i)
+        for i in range(20_000)
+    ]
+    _make_state_db(tmp_path, messages, index=index)
+    steps = 0  # SQLite's own work counter: the same on every run
+
+    def connect(path):
+        def count():
+            nonlocal steps
+            steps += 1
+
+        conn = sqlite3.connect(path)
+        conn.set_progress_handler(count, 100)
+        return conn
+
+    monkeypatch.setattr(corrections, "sqlite3", SimpleNamespace(connect=connect, Row=sqlite3.Row))
+    assert _details(tmp_path) == [f"actually {i:05}" for i in range(0, 500, 25)]
+    done, steps = steps, 0
+
+    conn = connect(tmp_path / "state.db")
+    conditions = " OR ".join("content LIKE ?" for _ in corrections.SESSION_KEYWORDS)
+    conn.execute(
+        f"SELECT content FROM messages WHERE role = 'user' AND ({conditions}) ORDER BY timestamp DESC LIMIT 20",
+        [f"%{kw}%" for kw in corrections.SESSION_KEYWORDS],
+    ).fetchall()
+    conn.close()
+    assert done < 1.25 * steps
 
 
 def test_equal_timestamps_keep_the_lowest_ids(tmp_path):
