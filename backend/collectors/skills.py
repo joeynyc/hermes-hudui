@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from ..cache import get_cached_or_compute
+from ..cache import FILE_ONLY_TTL, get_cached_or_compute
 from .models import SkillInfo, SkillsState
 from .utils import default_hermes_dir
 
@@ -117,5 +117,5 @@ def collect_skills(hermes_dir: str | None = None) -> SkillsState:
         cache_key=f"skills:{hermes_dir}",
         compute_fn=lambda: _do_collect_skills(skills_dir),
         dir_paths=[skills_dir],
-        ttl=60,  # 60 second cache even if unchanged
+        ttl=FILE_ONLY_TTL,
     )

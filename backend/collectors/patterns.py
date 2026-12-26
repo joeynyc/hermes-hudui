@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from ..cache import get_cached_or_compute
+from ..cache import FILE_ONLY_TTL, get_cached_or_compute
 from .models import (
     HourlyActivity,
     PatternsState,
@@ -297,5 +297,7 @@ def collect_patterns(hermes_dir: str | None = None) -> PatternsState:
         cache_key=f"patterns:{hermes_dir}",
         compute_fn=lambda: _do_collect_patterns(str(db_path)),
         file_paths=[db_path],
-        ttl=60,  # 60 second cache
+        # A failed read returns an empty state (hours are always filled in
+        # otherwise); retry that soon, the file may never change again.
+        ttl=lambda state: FILE_ONLY_TTL if state.hourly_activity else 60,
     )
