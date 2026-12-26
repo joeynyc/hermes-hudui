@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Set
 
 from fastapi import WebSocket
@@ -18,6 +19,7 @@ class WebSocketManager:
     def __init__(self):
         self._connections: Set[WebSocket] = set()
         self._lock = asyncio.Lock()
+        self.last_disconnect = 0.0  # time.monotonic() when a client last left
 
     async def connect(self, websocket: WebSocket) -> None:
         """Accept and track a new WebSocket connection."""
@@ -30,6 +32,7 @@ class WebSocketManager:
         """Remove a WebSocket connection."""
         async with self._lock:
             self._connections.discard(websocket)
+            self.last_disconnect = time.monotonic()
         logger.debug(f"WebSocket disconnected. Total: {len(self._connections)}")
 
     async def broadcast(self, message: dict) -> int:
