@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { memo, useState } from 'react'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import 'highlight.js/styles/atom-one-dark.css'
@@ -46,7 +46,144 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-export default function MessageBubble({ role, content, isStreaming }: MessageBubbleProps) {
+// Module scope, so React keeps the rendered blocks (and any text selected in
+// them) instead of remounting them on every render.
+const remarkPlugins = [remarkGfm]
+const rehypePlugins = [rehypeHighlight]
+const markdownComponents: Components = {
+  // Inline code — styled, no copy button
+  code({ className, children, ...props }) {
+    const isBlock = className?.includes('language-')
+    if (isBlock) {
+      // Block code: just render the code element (pre wrapper handles copy)
+      return <code className={className} {...props}>{children}</code>
+    }
+    return (
+      <code
+        style={{
+          background: 'var(--hud-bg-deep)',
+          color: 'var(--hud-primary)',
+          padding: '1px 4px',
+          fontSize: '0.85em',
+          fontFamily: 'monospace',
+        }}
+        {...props}
+      >
+        {children}
+      </code>
+    )
+  },
+  // Pre block — wraps code block, provides copy button via group hover
+  pre({ children, node, ...props }) {
+    // Extract raw text from AST for clipboard
+    const rawText: string = (() => {
+      const codeNode = (node as any)?.children?.[0]
+      if (codeNode?.type === 'element' && codeNode?.children?.[0]?.type === 'text') {
+        return codeNode.children[0].value ?? ''
+      }
+      return ''
+    })()
+
+    return (
+      <div className="relative group my-2">
+        <CopyButton text={rawText} />
+        <pre
+          style={{
+            background: 'var(--hud-bg-deep)',
+            border: '1px solid var(--hud-border)',
+            borderRadius: '2px',
+            padding: '0.75rem',
+            overflowX: 'auto',
+            fontSize: '13px',
+            margin: 0,
+          }}
+          {...props}
+        >
+          {children}
+        </pre>
+      </div>
+    )
+  },
+  // Style blockquotes
+  blockquote({ children, ...props }) {
+    return (
+      <blockquote
+        style={{
+          borderLeft: '3px solid var(--hud-primary)',
+          paddingLeft: '0.75rem',
+          margin: '0.5rem 0',
+          color: 'var(--hud-text-dim)',
+          fontStyle: 'italic',
+        }}
+        {...props}
+      >
+        {children}
+      </blockquote>
+    )
+  },
+  // Style links
+  a({ children, href, ...props }) {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        style={{ color: 'var(--hud-primary)', textDecoration: 'underline' }}
+        {...props}
+      >
+        {children}
+      </a>
+    )
+  },
+  // Style tables
+  table({ children, ...props }) {
+    return (
+      <div style={{ overflowX: 'auto', margin: '0.5rem 0' }}>
+        <table
+          style={{
+            borderCollapse: 'collapse',
+            width: '100%',
+            fontSize: '13px',
+          }}
+          {...props}
+        >
+          {children}
+        </table>
+      </div>
+    )
+  },
+  th({ children, ...props }) {
+    return (
+      <th
+        style={{
+          border: '1px solid var(--hud-border)',
+          padding: '4px 8px',
+          background: 'var(--hud-bg-surface)',
+          color: 'var(--hud-primary)',
+          textAlign: 'left',
+        }}
+        {...props}
+      >
+        {children}
+      </th>
+    )
+  },
+  td({ children, ...props }) {
+    return (
+      <td
+        style={{
+          border: '1px solid var(--hud-border)',
+          padding: '4px 8px',
+        }}
+        {...props}
+      >
+        {children}
+      </td>
+    )
+  },
+}
+
+function MessageBubble({ role, content, isStreaming }: MessageBubbleProps) {
   const isUser = role === 'user'
   const isAssistant = role === 'assistant'
 
@@ -75,140 +212,9 @@ export default function MessageBubble({ role, content, isStreaming }: MessageBub
           // Assistant messages: full markdown rendering
           <div className="prose-hud">
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeHighlight]}
-              components={{
-                // Inline code — styled, no copy button
-                code({ className, children, ...props }) {
-                  const isBlock = className?.includes('language-')
-                  if (isBlock) {
-                    // Block code: just render the code element (pre wrapper handles copy)
-                    return <code className={className} {...props}>{children}</code>
-                  }
-                  return (
-                    <code
-                      style={{
-                        background: 'var(--hud-bg-deep)',
-                        color: 'var(--hud-primary)',
-                        padding: '1px 4px',
-                        fontSize: '0.85em',
-                        fontFamily: 'monospace',
-                      }}
-                      {...props}
-                    >
-                      {children}
-                    </code>
-                  )
-                },
-                // Pre block — wraps code block, provides copy button via group hover
-                pre({ children, node, ...props }) {
-                  // Extract raw text from AST for clipboard
-                  const rawText: string = (() => {
-                    const codeNode = (node as any)?.children?.[0]
-                    if (codeNode?.type === 'element' && codeNode?.children?.[0]?.type === 'text') {
-                      return codeNode.children[0].value ?? ''
-                    }
-                    return ''
-                  })()
-
-                  return (
-                    <div className="relative group my-2">
-                      <CopyButton text={rawText} />
-                      <pre
-                        style={{
-                          background: 'var(--hud-bg-deep)',
-                          border: '1px solid var(--hud-border)',
-                          borderRadius: '2px',
-                          padding: '0.75rem',
-                          overflowX: 'auto',
-                          fontSize: '13px',
-                          margin: 0,
-                        }}
-                        {...props}
-                      >
-                        {children}
-                      </pre>
-                    </div>
-                  )
-                },
-                // Style blockquotes
-                blockquote({ children, ...props }) {
-                  return (
-                    <blockquote
-                      style={{
-                        borderLeft: '3px solid var(--hud-primary)',
-                        paddingLeft: '0.75rem',
-                        margin: '0.5rem 0',
-                        color: 'var(--hud-text-dim)',
-                        fontStyle: 'italic',
-                      }}
-                      {...props}
-                    >
-                      {children}
-                    </blockquote>
-                  )
-                },
-                // Style links
-                a({ children, href, ...props }) {
-                  return (
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: 'var(--hud-primary)', textDecoration: 'underline' }}
-                      {...props}
-                    >
-                      {children}
-                    </a>
-                  )
-                },
-                // Style tables
-                table({ children, ...props }) {
-                  return (
-                    <div style={{ overflowX: 'auto', margin: '0.5rem 0' }}>
-                      <table
-                        style={{
-                          borderCollapse: 'collapse',
-                          width: '100%',
-                          fontSize: '13px',
-                        }}
-                        {...props}
-                      >
-                        {children}
-                      </table>
-                    </div>
-                  )
-                },
-                th({ children, ...props }) {
-                  return (
-                    <th
-                      style={{
-                        border: '1px solid var(--hud-border)',
-                        padding: '4px 8px',
-                        background: 'var(--hud-bg-surface)',
-                        color: 'var(--hud-primary)',
-                        textAlign: 'left',
-                      }}
-                      {...props}
-                    >
-                      {children}
-                    </th>
-                  )
-                },
-                td({ children, ...props }) {
-                  return (
-                    <td
-                      style={{
-                        border: '1px solid var(--hud-border)',
-                        padding: '4px 8px',
-                      }}
-                      {...props}
-                    >
-                      {children}
-                    </td>
-                  )
-                },
-              }}
+              remarkPlugins={remarkPlugins}
+              rehypePlugins={rehypePlugins}
+              components={markdownComponents}
             >
               {content}
             </ReactMarkdown>
@@ -223,3 +229,7 @@ export default function MessageBubble({ role, content, isStreaming }: MessageBub
     </div>
   )
 }
+
+// The chat re-renders on every streamed update and composer poll; parse markdown
+// again only for the message that changed.
+export default memo(MessageBubble)
