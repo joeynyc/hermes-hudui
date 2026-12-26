@@ -117,6 +117,9 @@ AGENT_PROCESSES = [
     ("windsurf", "windsurf"),
 ]
 
+# pgrep (procps-ng 4) searches no further than this into a command line
+_PGREP_CMDLINE_LIMIT = 128 * 1024 - 1
+
 # Shells — excluded from "interesting" unmatched pane display
 _SHELL_COMMANDS = {"bash", "zsh", "sh", "fish", "dash", "tcsh", "csh"}
 
@@ -133,19 +136,57 @@ def _shorten_home_path(path: str) -> str:
     return "~" + path[len(home):] if path.startswith(home) else path
 
 
-def _get_process_info_linux(name: str, binary: str) -> list[AgentProcess]:
-    """Find all processes matching the binary name using /proc (Linux)."""
+def _read_proc_cmdlines(proc_dir: str = "/proc") -> Optional[list[tuple[int, bytes]]]:
+    """Return (pid, text) for every process in PID order, or None without a Linux /proc.
+
+    The text is what `pgrep -f` searches: arguments joined by spaces, or the
+    process name when the command line is empty (kernel threads, zombies).
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        pids = sorted(int(entry) for entry in os.listdir(proc_dir) if entry.isdecimal())
+    except OSError:
+        return None
+
+    cmdlines = []
+    for pid in pids:
+        try:
+            with open(f"{proc_dir}/{pid}/cmdline", "rb") as f:
+                text = f.read(_PGREP_CMDLINE_LIMIT)
+            if not text:
+                with open(f"{proc_dir}/{pid}/comm", "rb") as f:
+                    text = f.read()
+        except OSError:
+            continue  # exited since the listing, or not ours to read
+        cmdlines.append((pid, text.replace(b"\0", b" ")))
+    return cmdlines or None
+
+
+def _get_process_info_linux(
+    name: str,
+    binary: str,
+    cmdlines: Optional[list[tuple[int, bytes]]] = None,
+) -> list[AgentProcess]:
+    """Find all processes matching the binary name using /proc (Linux).
+
+    Falls back to pgrep when no /proc scan is given.
+    """
     agents = []
     try:
-        result = subprocess.run(
-            ["pgrep", "-f", binary],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode != 0 or not result.stdout.strip():
+        if cmdlines is not None:
+            pattern = re.compile(binary.encode())
+            pids = [pid for pid, text in cmdlines if pattern.search(text)]
+        else:
+            result = subprocess.run(
+                ["pgrep", "-f", binary],
+                capture_output=True, text=True, timeout=5,
+            )
+            pids = [int(p) for p in result.stdout.split()] if result.returncode == 0 else []
+
+        if not pids:
             agents.append(AgentProcess(name=name, binary=binary, running=False))
             return agents
-
-        pids = [int(p) for p in result.stdout.strip().split("\n") if p.strip()]
 
         for pid in pids:
             agent = AgentProcess(name=name, binary=binary, running=True, pid=pid)
@@ -294,11 +335,15 @@ def _get_process_info_macos(name: str, binary: str) -> list[AgentProcess]:
         return agents
 
 
-def _get_process_info(name: str, binary: str) -> list[AgentProcess]:
+def _get_process_info(
+    name: str,
+    binary: str,
+    cmdlines: Optional[list[tuple[int, bytes]]] = None,
+) -> list[AgentProcess]:
     """Find all processes matching the binary name. Dispatches by platform."""
     if sys.platform == "darwin":
         return _get_process_info_macos(name, binary)
-    return _get_process_info_linux(name, binary)
+    return _get_process_info_linux(name, binary, cmdlines)
 
 
 def _format_uptime(seconds: int) -> str:
@@ -487,7 +532,23 @@ def _get_recent_sessions(hermes_dir: str, limit: int = 10) -> list[RecentSession
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
+        # Pick the sessions first so only their messages are counted.
         cursor.execute("""
+            WITH recent AS (
+                SELECT id, source, title, started_at, ended_at, model
+                FROM sessions
+                ORDER BY started_at DESC, id
+                LIMIT ?
+            ),
+            counts AS (
+                SELECT
+                    m.session_id,
+                    COUNT(m.id) as msg_count,
+                    SUM(CASE WHEN m.tool_calls IS NOT NULL AND m.tool_calls != '[]' THEN 1 ELSE 0 END) as tool_count
+                FROM messages m
+                WHERE m.session_id IN (SELECT id FROM recent)
+                GROUP BY m.session_id
+            )
             SELECT
                 s.id,
                 s.source,
@@ -495,13 +556,11 @@ def _get_recent_sessions(hermes_dir: str, limit: int = 10) -> list[RecentSession
                 s.started_at,
                 s.ended_at,
                 s.model,
-                COUNT(m.id) as msg_count,
-                SUM(CASE WHEN m.tool_calls IS NOT NULL AND m.tool_calls != '[]' THEN 1 ELSE 0 END) as tool_count
-            FROM sessions s
-            LEFT JOIN messages m ON m.session_id = s.id
-            GROUP BY s.id
-            ORDER BY s.started_at DESC
-            LIMIT ?
+                COALESCE(c.msg_count, 0) as msg_count,
+                COALESCE(c.tool_count, 0) as tool_count
+            FROM recent s
+            LEFT JOIN counts c ON c.session_id = s.id
+            ORDER BY s.started_at DESC, s.id
         """, (limit,))
 
         for row in cursor.fetchall():
@@ -541,9 +600,10 @@ def collect_agents(hermes_dir: str | None = None) -> AgentsState:
     # Scan for agent processes
     processes = []
     seen_pids = set()
+    cmdlines = _read_proc_cmdlines()
 
     for name, binary in AGENT_PROCESSES:
-        found = _get_process_info(name, binary)
+        found = _get_process_info(name, binary, cmdlines)
         for agent in found:
             if agent.pid and agent.pid in seen_pids:
                 continue
