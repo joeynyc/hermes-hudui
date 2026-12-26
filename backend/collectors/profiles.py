@@ -4,20 +4,52 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
-from ..cache import get_cached_or_compute
 from .memory import MEMORY_MAX_CHARS, USER_MAX_CHARS
 from .models import ProfileInfo, ProfilesState
 from .utils import default_hermes_dir, safe_get
 
 _ALIAS_BIN_DIRS = [os.path.expanduser("~/.local/bin"), "/usr/local/bin"]
+
+# Gateway and local server status may be this old. Kept below the panel's 30 s
+# poll so every poll checks again; only quick repeat opens reuse it.
+_STATUS_TTL = 10
+
+# systemd unit or server origin -> (status, time.monotonic() of the check)
+_status_cache: dict[str, tuple[str, float]] = {}
+# state.db path -> (signature of the database and its WAL, stats)
+_session_stats_cache: dict[Path, tuple[list, dict]] = {}
+# skills dir -> ({directory: signature}, SKILL.md count)
+_skill_count_cache: dict[Path, tuple[dict, int]] = {}
+
+
+def _signature(path: str | Path) -> tuple[int, ...] | None:
+    """Identity of a path's current content, None if it does not exist."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ctime_ns, st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _settled(signatures, read_started: float) -> bool:
+    """True if nothing changed within 2 s of a read, or during it.
+
+    File timestamps are coarse: a second write in the same tick would leave the
+    signature unchanged, so a result read that soon must not be cached.
+    """
+    limit = (read_started - 2) * 1e9
+    return all(sig is None or sig[0] < limit for sig in signatures)
 
 
 def _parse_yaml_simple(text: str) -> dict:
@@ -125,6 +157,14 @@ def _read_session_stats(profile_dir: Path) -> dict:
     db_path = profile_dir / "state.db"
     if not db_path.exists():
         return stats
+    # Merely opening the database creates and removes an empty WAL, so an empty
+    # one counts as missing. The -shm file and directory mtime are ignored.
+    wal = _signature(f"{db_path}-wal")
+    signature = [_signature(db_path), wal if wal and wal[2] else None]
+    cached = _session_stats_cache.get(db_path)
+    if cached and cached[0] == signature:
+        return cached[1]
+    read_started = time.time()
     try:
         conn = sqlite3.connect(str(db_path))
         cur = conn.cursor()
@@ -156,6 +196,8 @@ def _read_session_stats(profile_dir: Path) -> dict:
                 except (ValueError, TypeError, OSError):
                     pass
         conn.close()
+        if _settled(signature, read_started):
+            _session_stats_cache[db_path] = (signature, stats)
     except Exception:
         pass
     return stats
@@ -166,7 +208,28 @@ def _count_skills(profile_dir: Path) -> int:
     skills_dir = profile_dir / "skills"
     if not skills_dir.exists():
         return 0
-    return sum(1 for _ in skills_dir.rglob("SKILL.md"))
+    # Adding, removing or renaming an entry changes its directory's signature.
+    cached = _skill_count_cache.get(skills_dir)
+    if cached and all(_signature(d) == sig for d, sig in cached[0].items()):
+        return cached[1]
+    read_started = time.time()
+    signatures = {}
+    count = 0
+    pending = [str(skills_dir)]
+    while pending:
+        directory = pending.pop()
+        signatures[directory] = _signature(directory)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count += entry.name == "SKILL.md"
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+        except OSError:
+            pass
+    if _settled(signatures.values(), read_started):
+        _skill_count_cache[skills_dir] = (signatures, count)
+    return count
 
 
 def _count_cron_jobs(profile_dir: Path) -> int:
@@ -204,28 +267,29 @@ def _read_api_keys(profile_dir: Path) -> list[str]:
     return keys
 
 
-def _check_gateway_status(profile_name: str) -> str:
-    """Check systemd gateway service status."""
-    service = (
+def _gateway_service(profile_name: str) -> str:
+    return (
         f"hermes-gateway-{profile_name}"
         if profile_name != "default"
         else "hermes-gateway"
     )
+
+
+def _check_gateway_statuses(services: list[str]) -> list[str]:
+    """Check systemd gateway services with one systemctl call."""
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "is-active", service],
+            ["systemctl", "--user", "is-active", *services],
             capture_output=True,
             text=True,
             timeout=5,
         )
-        status = result.stdout.strip()
-        if status == "active":
-            return "active"
-        elif status == "inactive":
-            return "inactive"
-        return "unknown"
     except Exception:
-        return "unknown"
+        return ["unknown"] * len(services)
+    lines = result.stdout.splitlines()
+    if len(lines) != len(services):
+        return ["unknown"] * len(services)
+    return [line if line in ("active", "inactive") else "unknown" for line in lines]
 
 
 def _check_server_status(base_url: str) -> str:
@@ -246,6 +310,51 @@ def _check_server_status(base_url: str) -> str:
         return "running" if resp.status == 200 else "stopped"
     except (URLError, OSError, ValueError):
         return "stopped"
+
+
+def _server_origin(base_url: str) -> str:
+    """scheme://host:port part of base_url, all that the health check uses."""
+    return "/".join(base_url.split("/", 3)[:3])
+
+
+def _refresh_statuses(profiles: list[ProfileInfo]) -> None:
+    """Fill in gateway and server status, checking whatever expired in parallel."""
+    now = time.monotonic()
+
+    def expired(keys) -> list[str]:
+        return [
+            key
+            for key in dict.fromkeys(keys)
+            if key not in _status_cache or now - _status_cache[key][1] >= _STATUS_TTL
+        ]
+
+    services = expired(_gateway_service(p.name) for p in profiles)
+    origins = expired(_server_origin(p.base_url) for p in profiles)
+    # systemctl prints one line per plain name. Globs, templates and names with
+    # a suffix can expand, reorder or merge, so those are asked for on their own.
+    plain = [s for s in services if re.fullmatch(r"[A-Za-z0-9_-]{1,200}", s)]
+    batches = [[s] for s in services if s not in plain]
+    if plain:
+        batches.append(plain)
+
+    if batches or origins:
+        with ThreadPoolExecutor(max_workers=len(batches) + len(origins)) as pool:
+            checks = [
+                (batch, pool.submit(_check_gateway_statuses, batch))
+                for batch in batches
+            ]
+            checks += [
+                ([origin], pool.submit(lambda o: [_check_server_status(o)], origin))
+                for origin in origins
+            ]
+        checked = time.monotonic()
+        for keys, future in checks:
+            for key, status in zip(keys, future.result()):
+                _status_cache[key] = (status, checked)
+
+    for p in profiles:
+        p.gateway_status = _status_cache[_gateway_service(p.name)][0]
+        p.server_status = _status_cache[_server_origin(p.base_url)][0]
 
 
 def _collect_single_profile(
@@ -310,8 +419,6 @@ def _collect_single_profile(
     skill_count = _count_skills(profile_dir)
     cron_count = _count_cron_jobs(profile_dir)
     api_keys = _read_api_keys(profile_dir)
-    gateway = _check_gateway_status(name)
-    server = _check_server_status(base_url)
     try:
         port = urlparse(base_url).port if base_url else None
     except Exception:
@@ -352,16 +459,22 @@ def _collect_single_profile(
         skill_count=skill_count,
         cron_job_count=cron_count,
         api_keys=api_keys,
-        gateway_status=gateway,
-        server_status=server,
         has_alias=has_alias,
         compression_enabled=comp_enabled,
         compression_model=comp_model,
     )
 
 
-def _do_collect_profiles(hermes_path: Path) -> ProfilesState:
-    """Actually collect all profile data (internal, uncached)."""
+def collect_profiles(hermes_dir: str | None = None) -> ProfilesState:
+    """Collect data for all Hermes profiles.
+
+    Small files are read every time; session stats and skill counts are reused
+    while their files are unchanged, live statuses for up to _STATUS_TTL.
+    """
+    if hermes_dir is None:
+        hermes_dir = default_hermes_dir()
+
+    hermes_path = Path(hermes_dir)
     profiles = []
 
     # Default profile is the hermes_dir itself
@@ -376,25 +489,5 @@ def _do_collect_profiles(hermes_path: Path) -> ProfilesState:
                 profile = _collect_single_profile(entry, entry.name)
                 profiles.append(profile)
 
+    _refresh_statuses(profiles)
     return ProfilesState(profiles=profiles)
-
-
-def collect_profiles(hermes_dir: str | None = None) -> ProfilesState:
-    """Collect data for all Hermes profiles (cached)."""
-    if hermes_dir is None:
-        hermes_dir = default_hermes_dir()
-
-    hermes_path = Path(hermes_dir)
-
-    # Monitor both main dir and profiles subdir
-    paths_to_monitor = [hermes_path]
-    profiles_dir = hermes_path / "profiles"
-    if profiles_dir.exists():
-        paths_to_monitor.append(profiles_dir)
-
-    return get_cached_or_compute(
-        cache_key=f"profiles:{hermes_dir}",
-        compute_fn=lambda: _do_collect_profiles(hermes_path),
-        dir_paths=paths_to_monitor,
-        ttl=45,  # 45 second cache
-    )
