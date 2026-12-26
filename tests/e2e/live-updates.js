@@ -22,6 +22,7 @@ const dashboard = { state: { config: { model: 'synthetic' } } }
 const bodies = {
   '/api/dashboard': dashboard,
   '/api/dashboard/overview': dashboard,
+  '/api/dashboard/details': { health: { services: [] } },
   '/api/actions/gateway-restart/status': { lines: [], exit_code: null },
   '/api/actions/hermes-update/status': { lines: [], exit_code: null },
   '/api/providers': { providers: [], warnings: [] },
