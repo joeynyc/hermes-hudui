@@ -80,7 +80,7 @@ FastAPI Backend (Python)
 - **`api/chat.py`** — Chat session CRUD, SSE streaming endpoint, cancel endpoint.
 - **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message. Captures `hermes_session_id` from stdout, queries `state.db` post-completion for tool calls and reasoning.
 - **`chat/streamer.py`** — SSE event emitter (`emit_token`, `emit_tool_start`, `emit_tool_end`, `emit_reasoning`, `emit_done`).
-- **`cache.py`** — Mtime-based cache invalidation (sessions 30s, skills 60s, patterns 60s, profiles 45s). Endpoints: `GET /api/cache/stats`, `POST /api/cache/clear`.
+- **`cache.py`** — Cache invalidated by file changes (mtime, size, inode; `state.db` includes its WAL), with a TTL as backstop (sessions, skills and patterns 10 min, profiles 45s). Endpoints: `GET /api/cache/stats`, `POST /api/cache/clear`.
 - **`file_watcher.py`** — Watches `~/.hermes/` via native filesystem events and broadcasts `data_changed` events. Frontend auto-refreshes via SWR mutation.
 
 ### Frontend (`frontend/src/`)

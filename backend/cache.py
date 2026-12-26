@@ -1,6 +1,6 @@
 """Intelligent caching for Hermes HUD collectors.
 
-Caches expensive operations with automatic invalidation based on file mtimes.
+Caches expensive operations with automatic invalidation when files change.
 """
 
 from __future__ import annotations
@@ -8,45 +8,75 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterable, TypeVar
 
 T = TypeVar("T")
 
-# In-memory cache storage: key -> (result, mtime_hash, timestamp)
-_cache_store: dict[str, tuple[Any, str, float]] = {}
+# In-memory cache storage: key -> (result, signature, time the compute started)
+_cache_store: dict[str, tuple[Any, tuple, float]] = {}
+_computing: set[str] = set()  # keys being computed; a clear removes them
+_store_lock = threading.Lock()  # guards the two above, never held while computing
+_key_locks: dict[str, threading.Lock] = {}
+
 DEFAULT_TTL = 30  # seconds
+# Backstop for results that depend on nothing but the files being monitored.
+FILE_ONLY_TTL = 600
+SETTLE_SECONDS = 2
 
 
-def _get_file_mtime(path: str | Path) -> float:
-    """Get file modification time, return 0 if not exists."""
+def _file_signature(path: str | Path | os.DirEntry) -> tuple | None:
+    """Identify a file's current content without reading it; None if missing.
+
+    The last item turns True once the file has been quiet for a moment. A write
+    can follow a read without moving the mtime (coarse filesystem clocks, or
+    SQLite publishing a commit just after writing its WAL), so what was read
+    while the file was still changing is read once more afterwards.
+    """
     try:
-        return os.path.getmtime(path)
-    except (OSError, FileNotFoundError):
-        return 0
+        st = os.stat(path)
+    except OSError:
+        return None
+    settled = abs(time.time() - st.st_mtime) >= SETTLE_SECONDS
+    return st.st_mtime_ns, st.st_size, st.st_ino, settled
 
 
-def _get_dir_mtime(path: str | Path) -> float:
-    """Get most recent mtime from directory contents (recursive)."""
-    path = Path(path)
-    if not path.exists():
-        return 0
-
-    max_mtime = _get_file_mtime(path)
-    try:
-        for item in path.rglob("*"):
-            if item.is_file():
-                max_mtime = max(max_mtime, _get_file_mtime(item))
-    except (OSError, PermissionError):
-        pass
-    return max_mtime
+def _database_signature(path: str) -> tuple:
+    """Signature that moves on every commit, including those only in the WAL."""
+    # SQLite puts the WAL next to the real file when the database is a symlink.
+    wal = _file_signature(os.path.realpath(path) + "-wal")
+    # Opening a database creates an empty WAL and closing it removes the file:
+    # no WAL and an empty one both mean that everything is in the main file.
+    return _file_signature(path), wal if wal and wal[1] else None
 
 
-def _compute_mtime_hash(*mtimes: float) -> str:
-    """Create hash from mtimes for cache key validation."""
-    data = ",".join(f"{m:.6f}" for m in mtimes)
-    return hashlib.sha256(data.encode()).hexdigest()[:16]
+def _dir_signature(path: str | Path) -> int:
+    """Signature of every file below a directory (symlinked ones not entered)."""
+    files = []
+    pending = [os.fspath(path)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.is_file():
+                        files.append((entry.path, _file_signature(entry)))
+        except OSError:
+            continue
+    files.sort()
+    # Hashed because the list can be long (all of HERMES_HOME for profiles).
+    return hash((_file_signature(path), tuple(files)))
+
+
+def _signature(file_paths: Iterable[str | Path], dir_paths: Iterable[str | Path]) -> tuple:
+    files = [os.fspath(p) for p in file_paths]
+    return (
+        *(_database_signature(p) if p.endswith(".db") else _file_signature(p) for p in files),
+        *(_dir_signature(p) for p in dir_paths),
+    )
 
 
 def cache_with_mtime(
@@ -80,63 +110,45 @@ def cache_with_mtime(
                 f"{func.__name__}:{hashlib.sha256(args_key.encode()).hexdigest()[:16]}"
             )
 
-            # Expand paths and get current mtimes
-            expanded_files = [os.path.expanduser(p) for p in file_paths]
-            expanded_dirs = [os.path.expanduser(p) for p in dir_paths]
-
-            file_mtimes = [_get_file_mtime(p) for p in expanded_files]
-            dir_mtimes = [_get_dir_mtime(p) for p in expanded_dirs]
-
-            current_mtime_hash = _compute_mtime_hash(*file_mtimes, *dir_mtimes)
-            now = time.time()
-
-            # Check cache
-            if cache_key in _cache_store:
-                result, stored_hash, timestamp = _cache_store[cache_key]
-                # Valid if mtimes match AND ttl not expired
-                if stored_hash == current_mtime_hash and (now - timestamp) < ttl:
-                    return result
-
-            # Cache miss or invalid - compute and store
-            result = func(*args, **kwargs)
-            _cache_store[cache_key] = (result, current_mtime_hash, now)
-            return result
+            return get_cached_or_compute(
+                cache_key,
+                lambda: func(*args, **kwargs),
+                file_paths=[os.path.expanduser(p) for p in file_paths],
+                dir_paths=[os.path.expanduser(p) for p in dir_paths],
+                ttl=ttl,
+            )
 
         # Expose cache management for testing/debugging
         wrapper._cache_key_prefix = func.__name__  # type: ignore
-        wrapper._cache_clear = lambda: _clear_prefix(func.__name__)  # type: ignore
+        wrapper._cache_clear = lambda: clear_cache_prefixes((func.__name__,))  # type: ignore
 
         return wrapper
 
     return decorator
 
 
-def _clear_prefix(prefix: str) -> int:
-    """Clear all cache entries with given prefix. Returns count cleared."""
-    global _cache_store
-    to_remove = [k for k in _cache_store if k.startswith(f"{prefix}:")]
-    for k in to_remove:
-        del _cache_store[k]
-    return len(to_remove)
-
-
 def clear_cache_prefixes(prefixes: set[str] | list[str] | tuple[str, ...]) -> int:
     """Clear cache entries for collector key prefixes."""
     normalized = {prefix.strip() for prefix in prefixes if prefix.strip()}
-    to_remove = [
-        key for key in _cache_store
-        if key.split(":", 1)[0] in normalized
-    ]
-    for key in to_remove:
-        del _cache_store[key]
+    with _store_lock:
+        to_remove = [
+            key for key in _cache_store
+            if key.split(":", 1)[0] in normalized
+        ]
+        for key in to_remove:
+            del _cache_store[key]
+        _computing.difference_update(
+            [key for key in _computing if key.split(":", 1)[0] in normalized]
+        )
     return len(to_remove)
 
 
 def clear_cache() -> int:
     """Clear entire cache. Returns count cleared."""
-    global _cache_store
-    count = len(_cache_store)
-    _cache_store.clear()
+    with _store_lock:
+        count = len(_cache_store)
+        _cache_store.clear()
+        _computing.clear()
     return count
 
 
@@ -144,7 +156,9 @@ def get_cache_stats() -> dict[str, Any]:
     """Get cache statistics for monitoring."""
     now = time.time()
     entries = []
-    for key, (_, _, timestamp) in _cache_store.items():
+    with _store_lock:
+        stored = list(_cache_store.items())
+    for key, (_, _, timestamp) in stored:
         entries.append(
             {
                 "key": key,
@@ -152,7 +166,7 @@ def get_cache_stats() -> dict[str, Any]:
             }
         )
     return {
-        "total_entries": len(_cache_store),
+        "total_entries": len(stored),
         "entries": sorted(entries, key=lambda x: x["age_seconds"], reverse=True),
     }
 
@@ -162,16 +176,19 @@ def get_cached_or_compute(
     compute_fn: Callable[[], T],
     file_paths: list[str | Path] = None,
     dir_paths: list[str | Path] = None,
-    ttl: int = DEFAULT_TTL,
+    ttl: int | Callable[[T], int] = DEFAULT_TTL,
 ) -> T:
     """Get cached result or compute it. For use with dynamic paths.
+
+    Each key is computed by one thread at a time. Others asking for it wait and
+    share the result, unless a file changed after that compute started.
 
     Args:
         cache_key: Unique key for this cache entry
         compute_fn: Function that returns the computed value
-        file_paths: Files to monitor for changes
+        file_paths: Files to monitor for changes (``*.db`` includes the WAL)
         dir_paths: Directories to monitor recursively
-        ttl: Cache time-to-live in seconds
+        ttl: Cache time-to-live in seconds, or a function of the result
 
     Example:
         def collect_sessions(hermes_dir: str) -> SessionsState:
@@ -191,19 +208,44 @@ def get_cached_or_compute(
     file_paths = file_paths or []
     dir_paths = dir_paths or []
 
-    file_mtimes = [_get_file_mtime(p) for p in file_paths]
-    dir_mtimes = [_get_dir_mtime(p) for p in dir_paths]
+    def is_fresh(entry: tuple[T, tuple, float]) -> bool:
+        result, stored_signature, timestamp = entry
+        max_age = ttl(result) if callable(ttl) else ttl
+        return stored_signature == signature and time.time() - timestamp < max_age
 
-    current_mtime_hash = _compute_mtime_hash(*file_mtimes, *dir_mtimes)
-    now = time.time()
+    requested = started = time.time()
+    signature = _signature(file_paths, dir_paths)
+    entry = _cache_store.get(cache_key)
+    if entry and is_fresh(entry):
+        return entry[0]
 
-    # Check cache
-    if cache_key in _cache_store:
-        result, stored_hash, timestamp = _cache_store[cache_key]
-        if stored_hash == current_mtime_hash and (now - timestamp) < ttl:
-            return result
+    key_lock = _key_locks.setdefault(cache_key, threading.Lock())
+    waited = not key_lock.acquire(blocking=False)
+    if waited:
+        key_lock.acquire()
+    try:
+        entry = _cache_store.get(cache_key)
+        # Computed entirely after this request came in: current by definition,
+        # even if the files keep changing or the compute outlasted its TTL.
+        if entry and entry[2] > requested:
+            return entry[0]
+        if waited:
+            started = time.time()
+            signature = _signature(file_paths, dir_paths)
+        if entry and is_fresh(entry):
+            return entry[0]
 
-    # Cache miss - compute and store
-    result = compute_fn()
-    _cache_store[cache_key] = (result, current_mtime_hash, now)
-    return result
+        with _store_lock:
+            _computing.add(cache_key)
+        try:
+            result = compute_fn()
+            with _store_lock:
+                # Not if the cache was cleared meanwhile: this may predate that.
+                if cache_key in _computing:
+                    _cache_store[cache_key] = (result, signature, started)
+        finally:
+            with _store_lock:
+                _computing.discard(cache_key)
+        return result
+    finally:
+        key_lock.release()
