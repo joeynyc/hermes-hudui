@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from backend.collectors.models import SessionInfo
-from backend.collectors.sessions import collect_sessions
+from backend.collectors.sessions import iter_recent_sessions
 from backend.collectors.utils import default_hermes_dir, parse_timestamp, safe_get
 from backend.models.replay import ReplayDetail, ReplayRun
 from backend.services.replay_normalizer import build_replay_run, normalize_session
@@ -20,14 +23,26 @@ def _db_path(hermes_dir: str | None = None) -> Path:
     return Path(default_hermes_dir(hermes_dir)) / "state.db"
 
 
+def _recent_sessions(hermes_dir: str | None = None) -> Iterator[SessionInfo]:
+    """Yield the Sessions list newest first, without its (much slower) totals."""
+    db = _db_path(hermes_dir)
+    if not db.exists():
+        return
+    try:
+        with closing(sqlite3.connect(str(db))) as conn:
+            conn.row_factory = sqlite3.Row
+            yield from iter_recent_sessions(conn)
+    except Exception:
+        logger.warning("Replay session load failed", exc_info=True)
+
+
 def list_replay_runs(limit: int = 50, hermes_dir: str | None = None) -> list[ReplayRun]:
-    state = collect_sessions(hermes_dir)
-    return [build_replay_run(session) for session in state.sessions[:limit]]
+    sessions = list(islice(_recent_sessions(hermes_dir), limit))
+    return [build_replay_run(session) for session in sessions]
 
 
 def _session_by_id(session_id: str, hermes_dir: str | None = None) -> SessionInfo | None:
-    state = collect_sessions(hermes_dir)
-    return next((session for session in state.sessions if session.id == session_id), None)
+    return next((session for session in _recent_sessions(hermes_dir) if session.id == session_id), None)
 
 
 def _load_messages(session_id: str, hermes_dir: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
