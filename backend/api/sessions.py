@@ -43,8 +43,9 @@ def _fts_match(text: str) -> str:
 @router.get("/sessions")
 def get_sessions(limit: int | None = Query(None, ge=1)):
     """Session overview; ``limit`` caps the listed sessions, not the totals."""
-    state = collect_sessions()
-    return to_dict(state, sessions=state.sessions[:limit])
+    result = to_dict(collect_sessions())
+    result["sessions"] = result["sessions"][:limit]
+    return result
 
 
 @router.get("/sessions/search")

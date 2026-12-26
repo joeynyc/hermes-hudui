@@ -22,25 +22,25 @@ const PlainMessage: MessageRenderer = ({ role, content }) => (
 )
 
 /**
- * The markdown renderer is a large chunk, so it downloads with the transcript
- * instead of with the tab. Null until then; unformatted text if it fails.
- * State rather than React.lazy: Suspense keeps a fallback up for 300 ms.
+ * The markdown renderer is a large chunk: it downloads once the tab is on
+ * screen, ready for the first transcript. Null until then; unformatted text if
+ * it fails. State rather than React.lazy: Suspense holds a fallback for 300 ms.
  */
-function useMessageBubble() {
+function useMessageBubble(tabReady: boolean) {
   const [component, setComponent] = useState<MessageRenderer | null>(null)
   useEffect(() => {
+    if (!tabReady) return
     import('./chat/MessageBubble').then(
       m => setComponent(() => m.default),
       () => setComponent(() => PlainMessage),
     )
-  }, [])
+  }, [tabReady])
   return component
 }
 
-function TranscriptViewer({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
+function TranscriptViewer({ sessionId, MessageBubble, onClose }: { sessionId: string; MessageBubble: MessageRenderer | null; onClose: () => void }) {
   const { t } = useTranslation()
   const { data, isLoading: isFetching } = useApi(`/sessions/${sessionId}/messages`, 0)
-  const MessageBubble = useMessageBubble()
   const isLoading = isFetching || !MessageBubble
 
   return (
@@ -162,6 +162,7 @@ function SearchResults({ query, onSelect }: { query: string; onSelect: (id: stri
 export default function SessionsPanel() {
   const { t } = useTranslation()
   const { data } = useApi(`/sessions?limit=${SESSION_ROWS}`, 30000)
+  const MessageBubble = useMessageBubble(!!data)
   const [activeTranscript, setActiveTranscript] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [submittedQuery, setSubmittedQuery] = useState('')
@@ -195,6 +196,7 @@ export default function SessionsPanel() {
       {activeTranscript && (
         <TranscriptViewer
           sessionId={activeTranscript}
+          MessageBubble={MessageBubble}
           onClose={() => setActiveTranscript(null)}
         />
       )}

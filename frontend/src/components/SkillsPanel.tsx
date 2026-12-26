@@ -38,31 +38,9 @@ function SkillItem({ skill, variant }: { skill: any; variant: 'category' | 'rece
   )
 }
 
-// Keyed by category where it is rendered: useApi keeps previous data across key
-// changes, which would show the last category's skills under the new title.
-function CategorySkills({ category }: { category: string }) {
-  const { t } = useTranslation()
-  const { data: skills } = useApi<any[]>(`/skills/category?name=${encodeURIComponent(category)}`, 60000)
-
-  if (!skills) {
-    return <div className="glow text-[13px] animate-pulse">{t('skills.scanning')}</div>
-  }
-
-  return (
-    <div className="space-y-2">
-      {skills.map((skill: any) => (
-        <SkillItem key={skill.name} skill={skill} variant="category" />
-      ))}
-      {skills.length === 0 && (
-        <div className="text-[13px]" style={{ color: 'var(--hud-text-dim)' }}>{t('dashboard.noSkillsInCategory')}</div>
-      )}
-    </div>
-  )
-}
-
 export default function SkillsPanel() {
   const { t } = useTranslation()
-  const { data } = useApi('/skills?summary=true', 60000)
+  const { data } = useApi('/skills?grouped=true', 60000)
   const [selectedCat, setSelectedCat] = useState<string | null>(null)
 
   // No data yet: first load, or it failed and SWR is about to retry
@@ -71,11 +49,15 @@ export default function SkillsPanel() {
   }
 
   const catCounts: Record<string, number> = data.category_counts || {}
+  const byCategory: Record<string, any[]> = data.by_category || {}
   const recentlyMod = data.recently_modified || []
 
   // Sort categories by count descending
   const sorted = Object.entries(catCounts).sort((a: any, b: any) => b[1] - a[1])
   const maxCount = sorted.length > 0 ? sorted[0][1] : 1
+
+  // Skills in selected category
+  const catSkills = selectedCat ? byCategory[selectedCat] || [] : []
 
   return (
     <>
@@ -132,7 +114,14 @@ export default function SkillsPanel() {
       {/* Selected category skills OR recently modified */}
       {selectedCat ? (
         <Panel title={selectedCat}>
-          <CategorySkills key={selectedCat} category={selectedCat} />
+          <div className="space-y-2">
+            {catSkills.map((skill: any) => (
+              <SkillItem key={skill.name} skill={skill} variant="category" />
+            ))}
+            {catSkills.length === 0 && (
+              <div className="text-[13px]" style={{ color: 'var(--hud-text-dim)' }}>{t('dashboard.noSkillsInCategory')}</div>
+            )}
+          </div>
         </Panel>
       ) : (
         <Panel title={t('dashboard.recentlyModified')}>

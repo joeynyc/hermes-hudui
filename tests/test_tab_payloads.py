@@ -6,14 +6,16 @@ response, which other consumers keep using.
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
 
 import pytest
+from fastapi import Request
 
 from backend.api.sessions import get_sessions
-from backend.api.skills import get_skills, get_skills_in_category
+from backend.api.skills import get_skills
 from backend.cache import clear_cache
 from backend.collectors.models import SessionInfo, SessionsState
 
@@ -24,6 +26,18 @@ def hermes_home(tmp_path: Path, monkeypatch) -> Path:
     clear_cache()
     yield tmp_path
     clear_cache()
+
+
+def _poll_skills(etag: str = "", grouped: bool = True):
+    headers = [(b"if-none-match", etag.encode())] if etag else []
+    return get_skills(Request({"type": "http", "headers": headers}), grouped=grouped)
+
+
+def _write_skill(home: Path, rel: str, description: str) -> Path:
+    path = home / "skills" / rel / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\ndescription: {description}\n---\n")
+    return path
 
 
 def test_session_limit_caps_the_list_but_not_the_totals(monkeypatch) -> None:
@@ -55,19 +69,34 @@ def test_session_limit_caps_the_list_but_not_the_totals(monkeypatch) -> None:
     assert limited == {**everything, "sessions": everything["sessions"][:2]}
 
 
-def test_skill_summary_and_categories_match_the_full_response(hermes_home: Path) -> None:
-    for i, rel in enumerate(["web/a", "web/b", "R&D 100%/c", "loose"]):
-        skill = hermes_home / "skills" / rel / "SKILL.md"
-        skill.parent.mkdir(parents=True)
-        skill.write_text(f"---\ndescription: skill {i}\n---\n")
-        os.utime(skill, (1_700_000_000 + i * 60,) * 2)
+def test_grouped_skills_leave_out_only_the_repeated_list(hermes_home: Path) -> None:
+    _write_skill(hermes_home, "web/a", "first")
+    _write_skill(hermes_home, "R&D 100%/b", "second")
 
-    everything = get_skills(summary=False)
-    summary = get_skills(summary=True)
+    everything = json.loads(_poll_skills(grouped=False).body)
+    grouped = json.loads(_poll_skills().body)
 
-    assert everything["category_counts"] == {"web": 2, "R&D 100%": 1, "uncategorized": 1}
-    assert summary == {key: everything[key] for key in summary}
-    assert summary.keys() == everything.keys() - {"skills", "by_category"}
-    for category, skills in everything["by_category"].items():
-        assert get_skills_in_category(category) == skills
-    assert get_skills_in_category("missing") == []
+    assert everything["category_counts"] == {"web": 1, "R&D 100%": 1}
+    listed = sorted(everything.pop("skills"), key=lambda s: s["name"])
+    repeated = sorted(sum(grouped["by_category"].values(), []), key=lambda s: s["name"])
+    assert listed == repeated
+    assert grouped == everything
+
+
+def test_skills_poll_is_empty_until_any_skill_changes(hermes_home: Path) -> None:
+    path = _write_skill(hermes_home, "web/a", "first")
+    known = _poll_skills().headers["etag"]
+
+    unchanged = _poll_skills(known)
+    assert (unchanged.status_code, unchanged.body) == (304, b"")
+    assert unchanged.headers["etag"] == known
+
+    # Same size and modification time: only the description differs.
+    stat = path.stat()
+    _write_skill(hermes_home, "web/a", "other")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    clear_cache()
+
+    changed = _poll_skills(known)
+    assert changed.status_code == 200
+    assert json.loads(changed.body)["by_category"]["web"][0]["description"] == "other"

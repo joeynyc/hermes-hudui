@@ -11,9 +11,7 @@ const skill = (name, category) => ({ name, category, description: '', path: `ski
 const replies = {
   '/api/sessions': { sessions: [{ id: 'synthetic', source: 'cli', title: 'Synthetic Session', message_count: 1, tool_call_count: 0 }], daily_stats: [] },
   '/api/sessions/synthetic/messages': { title: 'Synthetic Session', messages: [{ id: 1, role: 'assistant', content: '**synthetic answer**', token_count: 0 }] },
-  '/api/skills': { total: 2, custom_count: 0, category_counts: { first: 1, second: 1 }, recently_modified: [] },
-  '/api/skills/category?name=first': [skill('first-skill', 'first')],
-  '/api/skills/category?name=second': [skill('second-skill', 'second')],
+  '/api/skills': { total: 1, custom_count: 0, category_counts: { first: 1 }, by_category: { first: [skill('first-skill', 'first')] }, recently_modified: [] },
 }
 
 async function main() {
@@ -34,7 +32,7 @@ async function main() {
       const url = new URL(route.request().url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname === '/') return route.fulfill({ path: path.join(bundle, 'index.html') })
-      const key = url.pathname === '/api/skills/category' ? url.pathname + url.search : url.pathname
+      const key = url.pathname
       if ((replies[key] || /MessageBubble.*\.js$/.test(key)) && !dropped.has(key)) {
         dropped.add(key)
         return route.abort('connectionreset')
@@ -48,7 +46,10 @@ async function main() {
     await page.goto(origin)
     await page.getByTestId('top-tabs').waitFor()
 
+    const renderer = page.waitForRequest(/MessageBubble.*\.js$/)
     await openTab('sessions')
+    await page.getByRole('button', { name: /Synthetic Session/ }).waitFor()
+    await renderer // downloads ahead of the first transcript, not when it opens
     await page.getByRole('button', { name: /Synthetic Session/ }).click()
     await page.getByText('**synthetic answer**', { exact: true }).waitFor()
     await page.getByRole('button', { name: /Close$/i }).click()
@@ -57,10 +58,7 @@ async function main() {
     await openTab('skills')
     await page.getByRole('button', { name: /first/ }).click()
     await page.getByText('first-skill', { exact: true }).waitFor()
-    await page.getByRole('button', { name: /second/ }).click()
-    assert.equal(await page.getByText('first-skill', { exact: true }).count(), 0, 'Skills of the previous category must not stay under the new title')
-    await page.getByText('second-skill', { exact: true }).waitFor()
-    console.log('Skills recovered; a category never showed the skills of another one.')
+    console.log('Skills recovered.')
 
     assert.equal(dropped.size, Object.keys(replies).length + 1)
     assert.deepEqual(pageErrors, [])
