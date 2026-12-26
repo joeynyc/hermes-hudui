@@ -73,10 +73,11 @@ def _artifact_id(replay_id: str, artifact_type: str, seed: str) -> str:
 def _extract_test_counts(text: str) -> tuple[int | None, int | None]:
     clean = text.lower()
     passed = failed = None
-    match = re.search(r"(\d+)\s+passed", clean)
+    # The lookbehind stops a long digit run from being rescanned from every digit.
+    match = re.search(r"(?<!\d)(\d+)\s+passed", clean)
     if match:
         passed = int(match.group(1))
-    match = re.search(r"(\d+)\s+failed", clean)
+    match = re.search(r"(?<!\d)(\d+)\s+failed", clean)
     if match:
         failed = int(match.group(1))
     if "all tests passed" in clean and passed is None:
@@ -119,13 +120,11 @@ def _extract_skill_mutations(text: str) -> list[tuple[str, str]]:
 
 
 def _extract_project_paths(text: str) -> list[Path]:
-    candidates: list[Path] = []
+    candidates: dict[Path, None] = {}
     for match in re.finditer(r"(?:/home|/Users|/workspace|/tmp)/[A-Za-z0-9._/-]+", text):
         value = match.group(0).rstrip(".,;:)")
-        path = Path(value).expanduser()
-        if path not in candidates:
-            candidates.append(path)
-    return candidates
+        candidates[Path(value).expanduser()] = None
+    return list(candidates)
 
 
 def _extract_media_paths(text: str, extensions: tuple[str, ...]) -> list[str]:
@@ -153,18 +152,23 @@ def _tool_arguments(call: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _git_root(path: Path) -> Path | None:
+def _git_root(path: Path, known_roots: dict[Path, Path | None]) -> Path | None:
     current = path if path.is_dir() else path.parent
+    root = None
+    walked: list[Path] = []
     for candidate in [current, *current.parents]:
+        if candidate in known_roots:
+            root = known_roots[candidate]
+            break
+        walked.append(candidate)
         if (candidate / ".git").exists():
-            return candidate
-    return None
+            root = candidate
+            break
+    known_roots.update(dict.fromkeys(walked, root))
+    return root
 
 
-def _git_diff_artifact(run: ReplayRun, project_path: Path) -> ReplayArtifact | None:
-    root = _git_root(project_path)
-    if root is None:
-        return None
+def _git_diff_artifact(run: ReplayRun, root: Path) -> ReplayArtifact | None:
     try:
         status = subprocess.run(
             ["git", "status", "--short"],
@@ -308,7 +312,7 @@ def normalize_session(session: SessionInfo, messages: list[dict[str, Any]]) -> R
     tool_names: list[str] = []
     skill_names: list[str] = []
     transcript_lines: list[str] = []
-    project_paths: list[Path] = []
+    project_paths: dict[Path, None] = {}
     terminal_outputs: list[str] = []
     screenshot_paths: list[str] = []
     browser_recording_paths: list[str] = []
@@ -332,8 +336,7 @@ def normalize_session(session: SessionInfo, messages: list[dict[str, Any]]) -> R
             if skill_name not in skill_names:
                 skill_names.append(skill_name)
         for project_path in _extract_project_paths(content):
-            if project_path not in project_paths:
-                project_paths.append(project_path)
+            project_paths[project_path] = None
         for path in _extract_media_paths(content, (".png", ".jpg", ".jpeg")):
             if path not in screenshot_paths:
                 screenshot_paths.append(path)
@@ -416,9 +419,7 @@ def normalize_session(session: SessionInfo, messages: list[dict[str, Any]]) -> R
             for key in ("cwd", "workdir", "path", "repo", "project_path"):
                 value = args.get(key)
                 if isinstance(value, str):
-                    path = Path(value).expanduser()
-                    if path not in project_paths:
-                        project_paths.append(path)
+                    project_paths[Path(value).expanduser()] = None
             for key in ("screenshot", "screenshot_path", "image_path", "path"):
                 value = args.get(key)
                 if isinstance(value, str) and Path(value).suffix.lower() in {".png", ".jpg", ".jpeg"}:
@@ -557,8 +558,14 @@ def normalize_session(session: SessionInfo, messages: list[dict[str, Any]]) -> R
             size_bytes=len(skill_summary.encode("utf-8")),
             hash=_hash_payload(skill_summary),
         ))
+    known_roots: dict[Path, Path | None] = {}
+    probed_roots: set[Path] = set()
     for project_path in project_paths:
-        artifact = _git_diff_artifact(run, project_path)
+        root = _git_root(project_path, known_roots)
+        if root is None or root in probed_roots:
+            continue
+        probed_roots.add(root)
+        artifact = _git_diff_artifact(run, root)
         if artifact:
             artifacts.append(artifact)
             artifacts.extend(_git_file_artifacts(run, artifact))
