@@ -36,7 +36,9 @@ async function main() {
         if (url.origin !== origin) return route.abort()
         if (url.pathname === '/') return route.fulfill({ path: path.join(bundle, 'index.html') })
         if (/^\/assets\/[\w.-]+$/.test(url.pathname)) return route.fulfill({ path: path.join(bundle, url.pathname) })
-        if (url.pathname !== '/api/dashboard') return route.fulfill({ status: 503, body: 'synthetic outage' })
+        if (url.pathname === '/api/dashboard/details') return route.fulfill({ json: { health: { services: [] } } })
+        // The page's first request, whether the dashboard is loaded whole or in two parts
+        if (!['/api/dashboard', '/api/dashboard/overview'].includes(url.pathname)) return route.fulfill({ status: 503, body: 'synthetic outage' })
         const model = `model-v${state.version}-end`
         state.requests++
         state.mostRunning = Math.max(state.mostRunning, ++state.running)
