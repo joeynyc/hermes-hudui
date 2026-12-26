@@ -268,82 +268,66 @@ def _parse_etime(etime: str) -> int:
         return 0
 
 
-def _get_process_info_macos(name: str, binary: str) -> list[AgentProcess]:
-    """Find all processes matching the binary name using ps (macOS)."""
-    agents = []
+def _read_ps_processes() -> Optional[list[tuple[int, int, str, str, str]]]:
+    """Return (pid, rss in KB, etime, tty, command) for every process in PID order (macOS).
+
+    Like `pgrep -f`, leaves out the HUD and its ancestors. None if ps fails.
+    """
     try:
         result = subprocess.run(
-            ["pgrep", "-f", binary],
-            capture_output=True, text=True, timeout=5,
+            ["ps", "-axo", "pid=,ppid=,rss=,etime=,tty=,command="],
+            capture_output=True, text=True, errors="replace", timeout=5,
         )
-        if result.returncode != 0 or not result.stdout.strip():
-            agents.append(AgentProcess(name=name, binary=binary, running=False))
-            return agents
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
 
-        pids = [int(p) for p in result.stdout.strip().split("\n") if p.strip()]
+    rows = []
+    parents = {}
+    for line in result.stdout.split("\n"):
+        try:
+            pid, ppid, rss, etime, tty, command = line.split(None, 5)
+            rows.append((int(pid), int(rss), etime, tty, command.strip()))
+            parents[int(pid)] = int(ppid)
+        except ValueError:
+            continue  # no command, or the end of the output
 
-        for pid in pids:
-            agent = AgentProcess(name=name, binary=binary, running=True, pid=pid)
-
-            # Get rss, etime, tty, command via ps
-            try:
-                ps_result = subprocess.run(
-                    ["ps", "-o", "rss=,etime=,tty=,command=", "-p", str(pid)],
-                    capture_output=True, text=True, timeout=5,
-                )
-                if ps_result.returncode == 0 and ps_result.stdout.strip():
-                    parts = ps_result.stdout.strip().split(None, 3)
-                    if len(parts) >= 1:
-                        try:
-                            agent.mem_mb = round(int(parts[0]) / 1024, 1)
-                        except ValueError:
-                            pass
-                    if len(parts) >= 2:
-                        age_seconds = _parse_etime(parts[1])
-                        agent.uptime_seconds = age_seconds
-                        agent.uptime = _format_uptime(age_seconds)
-                    if len(parts) >= 3 and parts[2] != "??":
-                        agent.tty = parts[2]
-                    if len(parts) >= 4:
-                        cmd = parts[3].strip()
-                        if len(cmd) > 80:
-                            cmd = cmd[:77] + "..."
-                        agent.cmdline = cmd
-            except (subprocess.TimeoutExpired, FileNotFoundError):
-                pass
-
-            # Try to get cwd via lsof (best-effort)
-            try:
-                lsof_result = subprocess.run(
-                    ["lsof", "-p", str(pid), "-Fn"],
-                    capture_output=True, text=True, timeout=3,
-                )
-                if lsof_result.returncode == 0:
-                    for line in lsof_result.stdout.split("\n"):
-                        if line.startswith("ncwd"):
-                            agent.cwd = _shorten_home_path(line[4:].strip())
-                            break
-            except (subprocess.TimeoutExpired, FileNotFoundError):
-                pass
-
-            agents.append(agent)
-
-        return agents
-
-    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
-        agents.append(AgentProcess(name=name, binary=binary, running=False))
-        return agents
+    pid = os.getpid()
+    while pid in parents:
+        pid = parents.pop(pid)
+    return sorted(row for row in rows if row[0] in parents) or None
 
 
-def _get_process_info(
+def _get_process_info_macos(
     name: str,
     binary: str,
-    cmdlines: Optional[list[tuple[int, bytes]]] = None,
+    rows: list[tuple[int, int, str, str, str]],
 ) -> list[AgentProcess]:
-    """Find all processes matching the binary name. Dispatches by platform."""
-    if sys.platform == "darwin":
-        return _get_process_info_macos(name, binary)
-    return _get_process_info_linux(name, binary, cmdlines)
+    """Find all processes matching the binary name in a ps listing (macOS)."""
+    agents = []
+    for pid, rss, etime, tty, cmd in rows:
+        if not re.search(binary, cmd):
+            continue
+        age_seconds = _parse_etime(etime)
+        agents.append(AgentProcess(
+            name=name, binary=binary, running=True, pid=pid,
+            uptime=_format_uptime(age_seconds), uptime_seconds=age_seconds,
+            cmdline=cmd[:77] + "..." if len(cmd) > 80 else cmd,
+            mem_mb=round(rss / 1024, 1),
+            tty=tty if tty != "??" else None,
+        ))
+    return agents or [AgentProcess(name=name, binary=binary, running=False)]
+
+
+def _get_process_info(name: str, binary: str, scan: Optional[list]) -> list[AgentProcess]:
+    """Find all processes matching the binary name in this platform's scan.
+
+    Without a scan, pgrep finds the PIDs.
+    """
+    if sys.platform == "darwin" and scan is not None:
+        return _get_process_info_macos(name, binary, scan)
+    return _get_process_info_linux(name, binary, scan)
 
 
 def _format_uptime(seconds: int) -> str:
@@ -600,10 +584,10 @@ def collect_agents(hermes_dir: str | None = None) -> AgentsState:
     # Scan for agent processes
     processes = []
     seen_pids = set()
-    cmdlines = _read_proc_cmdlines()
+    scan = _read_ps_processes() if sys.platform == "darwin" else _read_proc_cmdlines()
 
     for name, binary in AGENT_PROCESSES:
-        found = _get_process_info(name, binary, cmdlines)
+        found = _get_process_info(name, binary, scan)
         for agent in found:
             if agent.pid and agent.pid in seen_pids:
                 continue
