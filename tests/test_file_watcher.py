@@ -1,11 +1,73 @@
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
+from backend import file_watcher
 from backend.cache import clear_cache, get_cache_stats, get_cached_or_compute
 from backend.file_watcher import (
     FileWatcherService,
+    _detect_change_type,
     _force_polling,
     _invalidate_cache_for,
+    _is_kept,
 )
+
+
+def _broadcasts(monkeypatch, *writes: tuple[float, str]) -> list[tuple[float, set[str]]]:
+    """Send (time, file) writes through the throttle; return (time, data types)."""
+    now = 0.0
+    sent = []
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    async def record(data_types: set[str], files: list[Path]) -> None:
+        sent.append((now, data_types))
+
+    async def run() -> None:
+        nonlocal now
+        watcher = FileWatcherService("/hermes")
+        monkeypatch.setattr(watcher, "_handle_changes", record)
+        for now, name in writes:
+            path = Path("/hermes") / name
+            types = _detect_change_type(path)
+            kept = dict.fromkeys(types, path) if _is_kept(path, types) else {}
+            await watcher._throttle(set(types), [path], kept)
+        if watcher._held_task:
+            await watcher._held_task
+
+    monkeypatch.setattr(file_watcher, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        file_watcher,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, create_task=asyncio.create_task, Event=asyncio.Event),
+    )
+    asyncio.run(run())
+    return sent
+
+
+def test_change_during_throttle_is_announced_once_when_it_ends(monkeypatch) -> None:
+    writes = [(at, "cron/jobs.json") for at in (0.0, 1.0, 2.0, 4.0)]
+    assert _broadcasts(monkeypatch, *writes) == [(0.0, {"cron"}), (5.0, {"cron"})]
+
+
+def test_held_change_does_not_wait_for_other_data_types(monkeypatch) -> None:
+    writes = [(0.0, "cron/jobs.json"), (1.0, "cron/jobs.json"), (3.0, "skills/a/SKILL.md")]
+    assert _broadcasts(monkeypatch, *writes) == [
+        (0.0, {"cron"}), (3.0, {"skills"}), (5.0, {"cron"}),
+    ]
+
+
+def test_files_agents_write_all_the_time_are_not_announced_late(monkeypatch) -> None:
+    for name in (
+        "logs/agent.log",
+        "profiles/work/logs/agent.log",
+        "profiles/work/gateway_state.json",
+        "gateway_state.json",
+        "other.db",
+    ):
+        assert len(_broadcasts(monkeypatch, (0.0, name), (2.0, name))) == 1, name
 
 
 def test_file_watcher_watches_hermes_root_once(tmp_path: Path) -> None:
