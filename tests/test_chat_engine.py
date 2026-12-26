@@ -180,7 +180,8 @@ def _seed_state_db(path, rows):
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE messages "
-        "(session_id TEXT, tool_calls TEXT, reasoning TEXT, timestamp INTEGER)"
+        "(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, tool_calls TEXT, "
+        "reasoning TEXT, timestamp REAL)"
     )
     conn.executemany(
         "INSERT INTO messages (session_id, tool_calls, reasoning, timestamp) "
@@ -232,6 +233,138 @@ def test_emit_tool_events_emits_every_distinct_reasoning_block(monkeypatch, tmp_
         e.type for e in events if e.type in ("reasoning-delta", "tool-input-start")
     ]
     assert sequence == ["reasoning-delta", "tool-input-start", "reasoning-delta"]
+
+
+def _run_turns(monkeypatch, tmp_path, turns):
+    """Run one chat; each turn is (session id, writer called when hermes starts).
+
+    Returns the reasoning and tool call ids emitted per turn.
+    """
+    engine = fresh_engine(monkeypatch)
+    session = engine.create_session()
+    monkeypatch.setattr(
+        "backend.chat.engine.default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    pending = iter(turns)
+
+    def fake_popen(cmd, **kwargs):
+        hermes_session_id, write = next(pending)
+        write()
+        return FakeProcess(
+            stdout_chunks=[b"answer\n"],
+            stderr_lines=[f"session_id: {hermes_session_id}\n".encode()],
+        )
+
+    monkeypatch.setattr("backend.chat.engine.subprocess.Popen", fake_popen)
+    return [
+        [
+            event.data.get("delta") or event.data["toolCallId"]
+            for event in collect_events(engine.send_message(session.id, "go"))
+            if event.type in ("reasoning-delta", "tool-input-start")
+        ]
+        for _ in turns
+    ]
+
+
+def _tool_call(call_id):
+    return f'[{{"id": "{call_id}", "function": {{"name": "f", "arguments": "{{}}"}}}}]'
+
+
+def _append(path, *rows):
+    def write():
+        conn = sqlite3.connect(str(path))
+        conn.executemany(
+            "INSERT INTO messages (session_id, tool_calls, reasoning, timestamp) "
+            "VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    return write
+
+
+def test_resumed_turn_emits_only_its_own_tools_and_reasoning(monkeypatch, tmp_path):
+    db = tmp_path / "state.db"
+    _seed_state_db(db, [("other", _tool_call("unrelated"), None, 1.0)])
+
+    turns = _run_turns(
+        monkeypatch,
+        tmp_path,
+        [
+            ("s1", _append(db, ("s1", _tool_call("c1"), "same thought", 10.0))),
+            (
+                "s1",
+                _append(
+                    db,
+                    ("s1", _tool_call("c3"), None, 21.0),
+                    ("s1", _tool_call("c2"), "same thought", 20.0),
+                    ("other", _tool_call("concurrent"), None, 20.5),
+                ),
+            ),
+            ("s1", lambda: None),
+        ],
+    )
+
+    assert turns == [["same thought", "c1"], ["same thought", "c2", "c3"], []]
+
+
+def test_rows_copied_by_compression_are_not_emitted_again(monkeypatch, tmp_path):
+    db = tmp_path / "state.db"
+    _seed_state_db(db, [])
+
+    turns = _run_turns(
+        monkeypatch,
+        tmp_path,
+        [
+            ("s1", _append(db, ("s1", _tool_call("c1"), "one", 10.0))),
+            # compressed in place: the old row reappears under a new id
+            (
+                "s1",
+                _append(
+                    db,
+                    ("s1", _tool_call("c1"), "one", 10.0),
+                    ("s1", _tool_call("c2"), "two", 20.0),
+                ),
+            ),
+            # compressed into a new session, which starts with the old rows
+            (
+                "s2",
+                _append(
+                    db,
+                    ("s2", _tool_call("c1"), "one", 10.0),
+                    ("s2", _tool_call("c2"), "two", 20.0),
+                    ("s2", _tool_call("c3"), "three", 30.0),
+                ),
+            ),
+        ],
+    )
+
+    assert turns == [["one", "c1"], ["two", "c2"], ["three", "c3"]]
+
+
+def test_resumed_turn_keeps_its_tools_when_old_rows_are_unreadable(
+    monkeypatch, tmp_path
+):
+    import backend.chat.engine as engine_module
+
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(
+        engine_module, "default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    assert engine_module._last_message_id() == 0
+    assert not db.exists()
+
+    turns = _run_turns(
+        monkeypatch,
+        tmp_path,
+        [
+            ("s1", lambda: None),
+            ("s1", lambda: _seed_state_db(db, [("s1", _tool_call("c2"), "two", 20.0)])),
+        ],
+    )
+
+    assert turns == [[], ["two", "c2"]]
 
 
 def test_cancel_stream_escalates_to_kill(monkeypatch):

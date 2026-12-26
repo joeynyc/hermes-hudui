@@ -35,19 +35,59 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 _WARNING_RE = re.compile(r"^⚠")
 
 
-def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
-    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events."""
+def _last_message_id() -> int:
+    """Return the newest message id in state.db, or 0 when it cannot be read.
+
+    0 makes ``_emit_tool_events`` send the whole session: repeating old tool
+    calls is better than losing the current ones.
+    """
+    db_path = Path(default_hermes_dir()).resolve() / "state.db"
+    try:
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            return conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def _emit_tool_events(
+    streamer: "ChatStreamer",
+    hermes_session_id: str,
+    after_id: int = 0,
+    resumed_session_id: str | None = None,
+) -> None:
+    """Emit SSE events for the session's tool calls and reasoning newer than ``after_id``.
+
+    Context compression copies earlier messages under new ids, into the same
+    session or a new one. The copies keep their timestamp, so a row that shares
+    it with an old row of this conversation is not from the current turn.
+    """
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages
+                """SELECT tool_calls, reasoning FROM messages AS m
                    WHERE session_id = ?
+                     AND id > ?
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM messages AS old
+                         WHERE old.session_id IN (?, ?)
+                           AND old.timestamp = m.timestamp
+                           AND old.id <= ?
+                     )
                    ORDER BY timestamp ASC""",
-                (hermes_session_id,),
+                (
+                    hermes_session_id,
+                    after_id,
+                    hermes_session_id,
+                    resumed_session_id,
+                    after_id,
+                ),
             ).fetchall()
         finally:
             conn.close()
@@ -282,8 +322,9 @@ class ChatEngine:
             cmd.extend(["--profile", session.profile])
         if session.model:
             cmd.extend(["-m", session.model])
-        if session.hermes_session_id:
-            cmd.extend(["--resume", session.hermes_session_id])
+        resumed_session_id = session.hermes_session_id
+        if resumed_session_id:
+            cmd.extend(["--resume", resumed_session_id])
         # Tag as tool source so it doesn't clutter user session list
         cmd.extend(["--source", "tool"])
 
@@ -309,6 +350,9 @@ class ChatEngine:
         def run_subprocess():
             process: subprocess.Popen | None = None
             try:
+                # Must be read before hermes starts, so none of this turn's rows
+                # are mistaken for old ones. A new session has no old rows.
+                after_id = _last_message_id() if resumed_session_id else 0
                 process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -436,7 +480,9 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id)
+                    _emit_tool_events(
+                        streamer, hermes_session_id, after_id, resumed_session_id
+                    )
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")
