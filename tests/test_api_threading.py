@@ -40,6 +40,7 @@ def test_blocking_read_handlers_are_sync_for_fastapi_threadpool() -> None:
         providers.get_providers,
         model_info.get_model_info,
         model_info.get_model_analytics,
+        model_info.get_model_analytics_sessions,
         snapshots.get_snapshots,
         memory.get_memory,
         profiles.get_profiles,

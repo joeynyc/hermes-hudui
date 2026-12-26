@@ -47,7 +47,6 @@ interface ModelUsage {
   max_output_tokens: number
   total_tokens: number
   avg_tokens_per_session: number
-  session_details: ModelSessionUsage[]
 }
 
 interface ModelSessionUsage {
@@ -68,6 +67,12 @@ interface ModelSessionUsage {
   actual_cost_usd: number
   total_tokens: number
   duration_seconds: number
+}
+
+interface ModelSessionsPage {
+  sessions: ModelSessionUsage[]
+  total: number
+  offset: number
 }
 
 interface ModelAnalytics {
@@ -153,6 +158,100 @@ function sortValue(model: ModelUsage, key: SortKey): string | number {
   }
 }
 
+const SESSIONS_PER_PAGE = 100
+
+function ModelSessions({ model, provider, days }: { model: string; provider: string; days: number }) {
+  const { t } = useTranslation()
+  const [offset, setOffset] = useState(0)
+  const query = new URLSearchParams({
+    model,
+    provider,
+    days: String(days),
+    limit: String(SESSIONS_PER_PAGE),
+    offset: String(offset),
+  })
+  const { data, error, isLoading, isValidating, mutate } = useApi<ModelSessionsPage>(`/model-analytics/sessions?${query}`, 30000)
+
+  return (
+    <>
+      {error && (
+        <div className="flex items-center gap-2 mb-2 text-[12px]" role="alert" style={{ color: 'var(--hud-error)' }}>
+          {t('modelInfo.sessionsError')}
+          <button
+            type="button"
+            className="px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40"
+            style={{ border: '1px solid var(--hud-border)', color: 'var(--hud-text)' }}
+            disabled={isValidating}
+            onClick={() => mutate()}
+          >
+            {isValidating ? '...' : t('modelInfo.retry')}
+          </button>
+        </div>
+      )}
+      {!data && !error && (
+        <div className="glow text-[12px] animate-pulse">{t('modelInfo.sessionsLoading')}</div>
+      )}
+      {data && (
+        <>
+          <div className="overflow-x-auto" style={{ opacity: isLoading ? 0.5 : 1 }}>
+            <table className="w-full text-[11px]">
+              <thead>
+                <tr style={{ color: 'var(--hud-text-dim)', borderBottom: '1px solid var(--hud-border)' }}>
+                  <th className="text-left py-1 pr-3">{t('modelInfo.session')}</th>
+                  <th className="text-left py-1 pr-3">{t('modelInfo.source')}</th>
+                  <th className="text-right py-1 pr-3">{t('modelInfo.messages')}</th>
+                  <th className="text-right py-1 pr-3">{t('modelInfo.tokens')}</th>
+                  <th className="text-right py-1 pr-3">{t('modelInfo.duration')}</th>
+                  <th className="text-right py-1 pr-3">{t('modelInfo.lastUsed')}</th>
+                  <th className="text-right py-1">{t('modelInfo.cost')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.sessions.map((session) => (
+                  <tr key={session.id} style={{ borderBottom: '1px solid var(--hud-border)' }}>
+                    <td className="py-1.5 pr-3">
+                      <div style={{ color: 'var(--hud-text)' }}>{session.title || session.id}</div>
+                      {session.title && (
+                        <div className="font-mono text-[10px]" style={{ color: 'var(--hud-text-dim)' }}>{session.id}</div>
+                      )}
+                    </td>
+                    <td className="py-1.5 pr-3" style={{ color: 'var(--hud-text-dim)' }}>{session.source || '—'}</td>
+                    <td className="py-1.5 pr-3 text-right">{session.messages}</td>
+                    <td className="py-1.5 pr-3 text-right">{formatTokens(session.total_tokens)}</td>
+                    <td className="py-1.5 pr-3 text-right">{session.duration_seconds ? formatDur(session.duration_seconds) : '-'}</td>
+                    <td className="py-1.5 pr-3 text-right whitespace-nowrap">{session.started_at ? timeAgo(session.started_at) : '-'}</td>
+                    <td className="py-1.5 text-right"><Money value={session.actual_cost_usd || session.estimated_cost_usd} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {data.total > SESSIONS_PER_PAGE && (
+            <div className="flex items-center justify-end gap-2 mt-2 text-[11px]" style={{ color: 'var(--hud-text-dim)' }}>
+              <span>{data.offset + 1}–{data.offset + data.sessions.length} / {data.total}</span>
+              {([
+                ['modelInfo.previous', data.offset - SESSIONS_PER_PAGE],
+                ['modelInfo.next', data.offset + SESSIONS_PER_PAGE],
+              ] as const).map(([label, target]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="px-2 py-0.5 cursor-pointer disabled:opacity-40"
+                  style={{ border: '1px solid var(--hud-border)', color: 'var(--hud-text)' }}
+                  disabled={target < 0 || target >= data.total}
+                  onClick={() => setOffset(target)}
+                >
+                  {t(label)}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </>
+  )
+}
+
 export default function ModelInfoPanel() {
   const { t } = useTranslation()
   const [periodDays, setPeriodDays] = useState<PeriodDays>(30)
@@ -160,7 +259,7 @@ export default function ModelInfoPanel() {
   const [expandedModel, setExpandedModel] = useState<string | null>(null)
   const { data, isLoading } = useApi<ModelInfo>('/model-info', 30000)
   const analyticsDays = periodDays === null ? 0 : periodDays
-  const { data: analytics } = useApi<ModelAnalytics>(`/model-analytics?days=${analyticsDays}`, 30000)
+  const { data: analytics } = useApi<ModelAnalytics>(`/model-analytics?days=${analyticsDays}&summary=true`, 30000)
 
   const sortedModels = useMemo(() => {
     const models = analytics?.models ?? []
@@ -432,39 +531,7 @@ export default function ModelInfoPanel() {
                               <div className="text-[11px] uppercase tracking-widest mb-2" style={{ color: 'var(--hud-text-dim)' }}>
                                 {t('modelInfo.sessionDrilldown')}
                               </div>
-                              <div className="overflow-x-auto">
-                                <table className="w-full text-[11px]">
-                                  <thead>
-                                    <tr style={{ color: 'var(--hud-text-dim)', borderBottom: '1px solid var(--hud-border)' }}>
-                                      <th className="text-left py-1 pr-3">{t('modelInfo.session')}</th>
-                                      <th className="text-left py-1 pr-3">{t('modelInfo.source')}</th>
-                                      <th className="text-right py-1 pr-3">{t('modelInfo.messages')}</th>
-                                      <th className="text-right py-1 pr-3">{t('modelInfo.tokens')}</th>
-                                      <th className="text-right py-1 pr-3">{t('modelInfo.duration')}</th>
-                                      <th className="text-right py-1 pr-3">{t('modelInfo.lastUsed')}</th>
-                                      <th className="text-right py-1">{t('modelInfo.cost')}</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {model.session_details.map((session) => (
-                                      <tr key={session.id} style={{ borderBottom: '1px solid var(--hud-border)' }}>
-                                        <td className="py-1.5 pr-3">
-                                          <div style={{ color: 'var(--hud-text)' }}>{session.title || session.id}</div>
-                                          {session.title && (
-                                            <div className="font-mono text-[10px]" style={{ color: 'var(--hud-text-dim)' }}>{session.id}</div>
-                                          )}
-                                        </td>
-                                        <td className="py-1.5 pr-3" style={{ color: 'var(--hud-text-dim)' }}>{session.source || '—'}</td>
-                                        <td className="py-1.5 pr-3 text-right">{session.messages}</td>
-                                        <td className="py-1.5 pr-3 text-right">{formatTokens(session.total_tokens)}</td>
-                                        <td className="py-1.5 pr-3 text-right">{session.duration_seconds ? formatDur(session.duration_seconds) : '-'}</td>
-                                        <td className="py-1.5 pr-3 text-right whitespace-nowrap">{session.started_at ? timeAgo(session.started_at) : '-'}</td>
-                                        <td className="py-1.5 text-right"><Money value={session.actual_cost_usd || session.estimated_cost_usd} /></td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
+                              <ModelSessions model={model.model} provider={model.provider} days={analyticsDays} />
                             </td>
                           </tr>
                         )}
