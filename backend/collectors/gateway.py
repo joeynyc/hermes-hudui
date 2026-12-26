@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..cache import get_cached_or_compute
+from ..hermes_cli import clear_hermes_cli_info_after
 from .models import GatewayState, ManagedToolsState, ManagedToolStatus, PlatformStatus
 from .utils import default_hermes_dir, load_yaml, parse_timestamp
 
@@ -357,6 +358,8 @@ def run_action(name: str, hermes_dir: Optional[str] = None) -> dict:
     finally:
         log_fh.close()
     _action_procs[name] = proc
+    if name == "hermes-update":
+        clear_hermes_cli_info_after(proc)
 
     state = {
         "name": name,

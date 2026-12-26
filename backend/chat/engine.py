@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
+from backend.hermes_cli import hermes_cli_info, prefetch_hermes_cli_info
 from .models import (
     ChatSession,
     ComposerState,
@@ -116,24 +117,11 @@ class ChatEngine:
         self._run_history: dict[str, list[dict[str, int | bool | str | None]]] = {}
         self._state_lock = threading.RLock()
         self._initialized = True
-        self._hermes_path = shutil.which("hermes")
-        self._cli_available = self._check_cli()
-
-    def _check_cli(self) -> bool:
-        """Check if hermes CLI is available."""
-        if not self._hermes_path:
-            return False
-        try:
-            result = subprocess.run(
-                [self._hermes_path, "--version"], capture_output=True, timeout=5
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
+        prefetch_hermes_cli_info()
 
     def is_available(self) -> bool:
-        """Check if chat is available."""
-        return self._cli_available
+        """Check if chat is available, waiting for the CLI probe if needed."""
+        return hermes_cli_info()[0] == "ok"
 
     def _configured_model(self, profile: Optional[str] = None) -> str:
         """Return the configured Hermes model for the default or named profile."""
@@ -164,7 +152,7 @@ class ChatEngine:
         self, profile: Optional[str] = None, model: Optional[str] = None
     ) -> ChatSession:
         """Create a new chat session."""
-        if not self._cli_available:
+        if not self.is_available():
             raise ChatNotAvailableError(
                 "Hermes CLI not available. Run: pip install 'hermes-hudui[chat]'  "
                 "(quotes required in zsh)"
@@ -277,7 +265,7 @@ class ChatEngine:
             self._terminate_process(previous_process)
 
         # Build command: hermes chat -q "message" -Q (quiet mode)
-        cmd = [self._hermes_path, "chat", "-q", content, "-Q"]
+        cmd = [shutil.which("hermes") or "hermes", "chat", "-q", content, "-Q"]
         if session.profile:
             cmd.extend(["--profile", session.profile])
         if session.model:
