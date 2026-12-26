@@ -1,6 +1,7 @@
 """Model-info endpoint."""
 
 import dataclasses
+from typing import Annotated
 
 from fastapi import APIRouter, Query
 
@@ -10,6 +11,16 @@ from .serialize import to_dict
 
 router = APIRouter()
 
+# What the Models tab shows for a session.
+_SESSION_ROW = (
+    "id", "title", "source", "started_at", "messages",
+    "total_tokens", "duration_seconds", "estimated_cost_usd", "actual_cost_usd",
+)
+
+
+def _session_rows(sessions) -> list[dict]:
+    return [{name: to_dict(getattr(s, name)) for name in _SESSION_ROW} for s in sessions]
+
 
 @router.get("/model-info")
 def get_model_info():
@@ -17,38 +28,25 @@ def get_model_info():
 
 
 @router.get("/model-analytics")
-def get_model_analytics(days: int = 30, summary: bool = False):
-    """Per-model totals. ``summary`` leaves ``session_details`` empty."""
-    period = None if days <= 0 else days
-    state = collect_model_analytics(days=period)
-    if summary:
-        # Copies: the collector result is shared through the cache.
-        state = dataclasses.replace(
-            state,
-            models=[dataclasses.replace(m, session_details=[]) for m in state.models],
-        )
-    return to_dict(state)
+def get_model_analytics(days: int = 30, recent: Annotated[int | None, Query(ge=0)] = None):
+    """Per-model usage. ``recent`` keeps only the newest N session rows per model."""
+    state = collect_model_analytics(days=None if days <= 0 else days)
+    if recent is None:
+        return to_dict(state)
+    # Copies: the collector result is shared through the cache.
+    models = [
+        dataclasses.replace(m, session_details=_session_rows(m.session_details[:recent]))
+        for m in state.models
+    ]
+    return to_dict(dataclasses.replace(state, models=models))
 
 
 @router.get("/model-analytics/sessions")
-def get_model_analytics_sessions(
-    model: str,
-    provider: str = "",
-    days: int = 30,
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-):
-    """One page of a model's sessions, in ``session_details`` order."""
-    period = None if days <= 0 else days
-    state = collect_model_analytics(days=period)
-    sessions = next(
-        (m.session_details for m in state.models if (m.model, m.provider) == (model, provider)),
+def get_model_analytics_sessions(model: str, provider: str = "", days: int = 30):
+    """All session rows of one model, newest first."""
+    state = collect_model_analytics(days=None if days <= 0 else days)
+    return next(
+        (_session_rows(m.session_details) for m in state.models
+         if (m.model, m.provider) == (model, provider)),
         [],
     )
-    # The list can shrink between polls; fall back to the last page that exists.
-    offset = min(offset, max(len(sessions) - 1, 0) // limit * limit)
-    return {
-        "sessions": to_dict(sessions[offset:offset + limit]),
-        "total": len(sessions),
-        "offset": offset,
-    }

@@ -290,7 +290,7 @@ def test_model_analytics_handles_old_session_schema(tmp_path: Path) -> None:
     assert state.models[0].api_calls == 0
 
 
-def test_model_analytics_summary_and_session_pages_match_full_response(
+def test_model_analytics_recent_and_session_list_match_full_response(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -312,33 +312,18 @@ def test_model_analytics_summary_and_session_pages_match_full_response(
             model=model,
         )
 
-    summary = get_model_analytics(days=0, summary=True)
+    recent = get_model_analytics(days=0, recent=2)
     full = get_model_analytics(days=0)
 
     assert len(full["models"]) == 3
     for model in full["models"]:
-        pages = [
-            get_model_analytics_sessions(
-                model=model["model"], provider=model["provider"], days=0, limit=2, offset=offset
-            )
-            for offset in (0, 2, 4)
+        rows = get_model_analytics_sessions(
+            model=model["model"], provider=model["provider"], days=0
+        )
+        assert len(rows) == model["sessions"] == 5
+        assert rows == [
+            {key: session[key] for key in rows[0]} for session in model["session_details"]
         ]
-        assert [s for page in pages for s in page["sessions"]] == model["session_details"]
-        assert {page["total"] for page in pages} == {model["sessions"]} == {5}
-        model["session_details"] = []
-    assert summary == full
-
-
-def test_model_sessions_page_past_the_end_returns_last_page(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    db_path = tmp_path / "state.db"
-    _make_state_db(db_path)
-    for i in range(4):
-        _insert_session(db_path, id=f"s{i}", source="cli", started_at=100 + i, model="m")
-
-    page = get_model_analytics_sessions(model="m", provider="", days=0, limit=2, offset=4)
-    unknown = get_model_analytics_sessions(model="gone", provider="", days=0, limit=2, offset=4)
-
-    assert page["offset"] == 2
-    assert [s["id"] for s in page["sessions"]] == ["s1", "s0"]
-    assert unknown == {"sessions": [], "total": 0, "offset": 0}
+        model["session_details"] = rows[:2]
+    assert recent == full
+    assert get_model_analytics_sessions(model="gone", provider="", days=0) == []

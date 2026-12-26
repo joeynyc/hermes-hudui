@@ -1,4 +1,5 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
+import { mutate as mutateCache } from 'swr'
 import { useApi } from '../hooks/useApi'
 import Panel from './Panel'
 import { formatDur, formatTokens, timeAgo } from '../lib/utils'
@@ -47,6 +48,7 @@ interface ModelUsage {
   max_output_tokens: number
   total_tokens: number
   avg_tokens_per_session: number
+  session_details: ModelSessionUsage[]
 }
 
 interface ModelSessionUsage {
@@ -54,25 +56,11 @@ interface ModelSessionUsage {
   title: string
   source: string
   started_at: string | null
-  ended_at: string | null
   messages: number
-  api_calls: number
-  tool_calls: number
-  input_tokens: number
-  output_tokens: number
-  cache_read_tokens: number
-  cache_write_tokens: number
-  reasoning_tokens: number
-  estimated_cost_usd: number
-  actual_cost_usd: number
   total_tokens: number
   duration_seconds: number
-}
-
-interface ModelSessionsPage {
-  sessions: ModelSessionUsage[]
-  total: number
-  offset: number
+  estimated_cost_usd: number
+  actual_cost_usd: number
 }
 
 interface ModelAnalytics {
@@ -158,19 +146,22 @@ function sortValue(model: ModelUsage, key: SortKey): string | number {
   }
 }
 
-const SESSIONS_PER_PAGE = 100
+// Rows per model that come with the totals, so expanding never starts empty.
+const RECENT_SESSIONS = 15
 
-function ModelSessions({ model, provider, days }: { model: string; provider: string; days: number }) {
+function ModelSessions({ usage, days }: { usage: ModelUsage; days: number }) {
   const { t } = useTranslation()
-  const [offset, setOffset] = useState(0)
-  const query = new URLSearchParams({
-    model,
-    provider,
-    days: String(days),
-    limit: String(SESSIONS_PER_PAGE),
-    offset: String(offset),
-  })
-  const { data, error, isLoading, isValidating, mutate } = useApi<ModelSessionsPage>(`/model-analytics/sessions?${query}`, 30000)
+  const { model, provider, sessions, session_details: recent } = usage
+  const path = sessions > recent.length
+    ? `/model-analytics/sessions?${new URLSearchParams({ model, provider, days: String(days) })}`
+    : null
+  const { data, error, isValidating, mutate } = useApi<ModelSessionUsage[]>(path, 30000)
+  const rows = (path && data) || recent
+
+  // Forget the list on collapse: reopening later must not show old rows over newer totals.
+  useEffect(() => () => {
+    if (path) mutateCache(`/api${path}`, undefined)
+  }, [path])
 
   return (
     <>
@@ -188,65 +179,43 @@ function ModelSessions({ model, provider, days }: { model: string; provider: str
           </button>
         </div>
       )}
-      {!data && !error && (
-        <div className="glow text-[12px] animate-pulse">{t('modelInfo.sessionsLoading')}</div>
-      )}
-      {data && (
-        <>
-          <div className="overflow-x-auto" style={{ opacity: isLoading ? 0.5 : 1 }}>
-            <table className="w-full text-[11px]">
-              <thead>
-                <tr style={{ color: 'var(--hud-text-dim)', borderBottom: '1px solid var(--hud-border)' }}>
-                  <th className="text-left py-1 pr-3">{t('modelInfo.session')}</th>
-                  <th className="text-left py-1 pr-3">{t('modelInfo.source')}</th>
-                  <th className="text-right py-1 pr-3">{t('modelInfo.messages')}</th>
-                  <th className="text-right py-1 pr-3">{t('modelInfo.tokens')}</th>
-                  <th className="text-right py-1 pr-3">{t('modelInfo.duration')}</th>
-                  <th className="text-right py-1 pr-3">{t('modelInfo.lastUsed')}</th>
-                  <th className="text-right py-1">{t('modelInfo.cost')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.sessions.map((session) => (
-                  <tr key={session.id} style={{ borderBottom: '1px solid var(--hud-border)' }}>
-                    <td className="py-1.5 pr-3">
-                      <div style={{ color: 'var(--hud-text)' }}>{session.title || session.id}</div>
-                      {session.title && (
-                        <div className="font-mono text-[10px]" style={{ color: 'var(--hud-text-dim)' }}>{session.id}</div>
-                      )}
-                    </td>
-                    <td className="py-1.5 pr-3" style={{ color: 'var(--hud-text-dim)' }}>{session.source || '—'}</td>
-                    <td className="py-1.5 pr-3 text-right">{session.messages}</td>
-                    <td className="py-1.5 pr-3 text-right">{formatTokens(session.total_tokens)}</td>
-                    <td className="py-1.5 pr-3 text-right">{session.duration_seconds ? formatDur(session.duration_seconds) : '-'}</td>
-                    <td className="py-1.5 pr-3 text-right whitespace-nowrap">{session.started_at ? timeAgo(session.started_at) : '-'}</td>
-                    <td className="py-1.5 text-right"><Money value={session.actual_cost_usd || session.estimated_cost_usd} /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {data.total > SESSIONS_PER_PAGE && (
-            <div className="flex items-center justify-end gap-2 mt-2 text-[11px]" style={{ color: 'var(--hud-text-dim)' }}>
-              <span>{data.offset + 1}–{data.offset + data.sessions.length} / {data.total}</span>
-              {([
-                ['modelInfo.previous', data.offset - SESSIONS_PER_PAGE],
-                ['modelInfo.next', data.offset + SESSIONS_PER_PAGE],
-              ] as const).map(([label, target]) => (
-                <button
-                  key={label}
-                  type="button"
-                  className="px-2 py-0.5 cursor-pointer disabled:opacity-40"
-                  style={{ border: '1px solid var(--hud-border)', color: 'var(--hud-text)' }}
-                  disabled={target < 0 || target >= data.total}
-                  onClick={() => setOffset(target)}
-                >
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          )}
-        </>
+      <div className="overflow-x-auto">
+        <table className="w-full text-[11px]">
+          <thead>
+            <tr style={{ color: 'var(--hud-text-dim)', borderBottom: '1px solid var(--hud-border)' }}>
+              <th className="text-left py-1 pr-3">{t('modelInfo.session')}</th>
+              <th className="text-left py-1 pr-3">{t('modelInfo.source')}</th>
+              <th className="text-right py-1 pr-3">{t('modelInfo.messages')}</th>
+              <th className="text-right py-1 pr-3">{t('modelInfo.tokens')}</th>
+              <th className="text-right py-1 pr-3">{t('modelInfo.duration')}</th>
+              <th className="text-right py-1 pr-3">{t('modelInfo.lastUsed')}</th>
+              <th className="text-right py-1">{t('modelInfo.cost')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((session) => (
+              <tr key={session.id} style={{ borderBottom: '1px solid var(--hud-border)' }}>
+                <td className="py-1.5 pr-3">
+                  <div style={{ color: 'var(--hud-text)' }}>{session.title || session.id}</div>
+                  {session.title && (
+                    <div className="font-mono text-[10px]" style={{ color: 'var(--hud-text-dim)' }}>{session.id}</div>
+                  )}
+                </td>
+                <td className="py-1.5 pr-3" style={{ color: 'var(--hud-text-dim)' }}>{session.source || '—'}</td>
+                <td className="py-1.5 pr-3 text-right">{session.messages}</td>
+                <td className="py-1.5 pr-3 text-right">{formatTokens(session.total_tokens)}</td>
+                <td className="py-1.5 pr-3 text-right">{session.duration_seconds ? formatDur(session.duration_seconds) : '-'}</td>
+                <td className="py-1.5 pr-3 text-right whitespace-nowrap">{session.started_at ? timeAgo(session.started_at) : '-'}</td>
+                <td className="py-1.5 text-right"><Money value={session.actual_cost_usd || session.estimated_cost_usd} /></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {path && !data && !error && (
+        <div className="glow text-[12px] mt-2 animate-pulse">
+          {t('modelInfo.sessionsLoading').replace('{count}', String(sessions))}
+        </div>
       )}
     </>
   )
@@ -259,7 +228,7 @@ export default function ModelInfoPanel() {
   const [expandedModel, setExpandedModel] = useState<string | null>(null)
   const { data, isLoading } = useApi<ModelInfo>('/model-info', 30000)
   const analyticsDays = periodDays === null ? 0 : periodDays
-  const { data: analytics } = useApi<ModelAnalytics>(`/model-analytics?days=${analyticsDays}&summary=true`, 30000)
+  const { data: analytics } = useApi<ModelAnalytics>(`/model-analytics?days=${analyticsDays}&recent=${RECENT_SESSIONS}`, 30000)
 
   const sortedModels = useMemo(() => {
     const models = analytics?.models ?? []
@@ -531,7 +500,7 @@ export default function ModelInfoPanel() {
                               <div className="text-[11px] uppercase tracking-widest mb-2" style={{ color: 'var(--hud-text-dim)' }}>
                                 {t('modelInfo.sessionDrilldown')}
                               </div>
-                              <ModelSessions model={model.model} provider={model.provider} days={analyticsDays} />
+                              <ModelSessions usage={model} days={analyticsDays} />
                             </td>
                           </tr>
                         )}
