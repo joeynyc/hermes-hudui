@@ -45,10 +45,11 @@ def fresh_engine(monkeypatch):
 
     engine_module.ChatEngine._instance = None
     monkeypatch.setattr(engine_module.shutil, "which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr(engine_module, "prefetch_hermes_cli_info", lambda: None)
     monkeypatch.setattr(
-        engine_module.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0),
+        engine_module,
+        "hermes_cli_info",
+        lambda: ("ok", "/usr/bin/hermes", "hermes 1.2.3"),
     )
     return engine_module.ChatEngine()
 

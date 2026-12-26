@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import time
 
+from ..hermes_cli import hermes_cli_info as _hermes_cli_info
 from .utils import default_hermes_dir
 import subprocess
 from dataclasses import dataclass, field
@@ -302,25 +302,6 @@ def _freshness_diag(name: str, path: Path, warning_after: int, broken_after: int
         suggested_fix="Recheck after Hermes writes fresh data." if status != "ok" else "",
         actions=[HealthAction(name="Recheck", kind="refresh")],
     )
-
-
-def _hermes_cli_info() -> tuple[str, str, str]:
-    path = shutil.which("hermes")
-    if not path:
-        return "broken", "", "hermes CLI not found"
-    try:
-        result = subprocess.run(
-            [path, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        version = (result.stdout or result.stderr).strip()
-        if result.returncode == 0:
-            return "ok", path, version or "version unavailable"
-        return "warning", path, version or "version check failed"
-    except (OSError, subprocess.TimeoutExpired):
-        return "warning", path, "version check failed"
 
 
 def _db_tables_and_columns(
