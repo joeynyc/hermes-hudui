@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { mutate } from 'swr'
+import { inFlight } from './useApi'
 
 interface WebSocketMessage {
   type: 'data_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
@@ -20,26 +21,50 @@ interface UseWebSocketReturn {
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
 const HEALTH_DEBOUNCE_MS = 750
 const HEALTH_MIN_REFRESH_MS = 3000
+const SILENT_REQUEST_MS = 18_000
 
 // Paths that changed while the page was hidden, refetched once when it is shown.
 const missedPaths = new Set<string>()
 
+// Keys that changed while a request for them was still running.
+const dueKeys = new Set<string>()
+
 // Refetch matching keys now if mounted, otherwise on their next mount, or
-// remember the path while the page is hidden. Call `mutate` with the filter
-// only: passing `undefined` as data clears the cache.
-function revalidatePath(path: string) {
+// remember the paths while the page is hidden. SWR drops a response once a newer
+// request has started, so changes arriving faster than responses would keep the
+// page from ever updating: let a running request finish, then refetch once.
+// Call `mutate` with the filter only: passing `undefined` as data clears the cache.
+function revalidate(paths: string[]) {
   if (document.visibilityState === 'hidden') {
-    missedPaths.add(path)
+    paths.forEach((path) => missedPaths.add(path))
     return
   }
-  mutate((key) => typeof key === 'string' && key.startsWith(path))
+  mutate((key) => {
+    if (typeof key !== 'string' || !paths.some((path) => key.startsWith(path))) return false
+    const request = inFlight.get(key)
+    if (!request) return true
+    if (!dueKeys.has(key)) {
+      dueKeys.add(key)
+      // Its connection may have died without an error: the first answer wins.
+      const retry = setTimeout(request.askAgain, SILENT_REQUEST_MS)
+      const refetch = () => {
+        clearTimeout(retry)
+        // The timeout lets SWR take the response first.
+        setTimeout(() => {
+          dueKeys.delete(key)
+          revalidate([key])
+        })
+      }
+      request.done.then(refetch, refetch)
+    }
+    return false
+  })
 }
 
 function catchUp() {
-  if (document.visibilityState === 'hidden') return
   const paths = [...missedPaths]
   missedPaths.clear()
-  mutate((key) => typeof key === 'string' && paths.some((path) => key.startsWith(path)))
+  revalidate(paths)
 }
 
 export function useWebSocket(): UseWebSocketReturn {
@@ -66,13 +91,13 @@ export function useWebSocket(): UseWebSocketReturn {
     }
 
     if (document.visibilityState === 'hidden') {
-      revalidatePath('/api/health')
+      revalidate(['/api/health'])
       return
     }
 
     healthRefreshTimeoutRef.current = setTimeout(() => {
       lastHealthRefreshRef.current = Date.now()
-      revalidatePath('/api/health')
+      revalidate(['/api/health'])
     }, delay)
   }, [])
 
@@ -142,12 +167,12 @@ export function useWebSocket(): UseWebSocketReturn {
 
             const path = typeToPath[dataType]
             if (path) {
-              revalidatePath(`/api${path}`)
+              revalidate([`/api${path}`])
             }
           })
 
           // Also revalidate dashboard silently
-          revalidatePath('/api/dashboard')
+          revalidate(['/api/dashboard'])
         }
       } catch (err) {
         console.warn('[WS] Failed to parse message:', err)
