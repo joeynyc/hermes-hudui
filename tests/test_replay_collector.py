@@ -101,6 +101,51 @@ def test_list_replay_runs_returns_latest_session_metadata(tmp_path: Path) -> Non
     assert runs[0].counts.messages == 2
 
 
+def test_list_replay_runs_fills_page_past_hidden_and_unparseable_rows(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _make_state_db(db)
+    _insert_session(db, id="unparseable", started_at=1e18)
+    _insert_session(db, id="internal", source="TOOL", started_at=500)
+    _insert_session(db, id="newest", started_at=400)
+    _insert_session(db, id="root", started_at=300, ended_at=310, end_reason="compression")
+    _insert_session(db, id="tip", started_at=311, parent_session_id="root")
+    _insert_session(db, id="oldest", started_at=100)
+
+    def listed(limit: int) -> list[str]:
+        return [run.source_session_id for run in list_replay_runs(limit, str(tmp_path))]
+
+    assert listed(2) == ["newest", "tip"]
+    assert listed(50) == ["newest", "tip", "oldest"]
+
+
+def test_get_replay_detail_finds_sessions_missing_from_the_list(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _make_state_db(db)
+    _insert_session(db, id="root", title="Root", started_at=300, ended_at=310, end_reason="compression")
+    _insert_session(db, id="tip", title="Tip", started_at=311, parent_session_id="root")
+    _insert_session(db, id="internal", title="Internal", source="tool", started_at=400)
+
+    for session_id, title in {"root": "Root", "tip": "Tip", "internal": "Internal"}.items():
+        detail = get_replay_detail(session_id, hermes_dir=str(tmp_path))
+        assert detail is not None
+        assert (detail.run.source_session_id, detail.run.title) == (session_id, title)
+
+
+def test_replay_reads_model_from_config_without_model_column(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _make_state_db(db)
+    _insert_session(db, model_config='{"model": "legacy-model"}')
+    with sqlite3.connect(db) as conn:
+        for column in ("model", "parent_session_id", "end_reason"):
+            conn.execute(f"ALTER TABLE sessions DROP COLUMN {column}")
+
+    detail = get_replay_detail("session-1", hermes_dir=str(tmp_path))
+
+    assert [run.primary_model for run in list_replay_runs(hermes_dir=str(tmp_path))] == ["legacy-model"]
+    assert detail is not None
+    assert detail.run.primary_model == "legacy-model"
+
+
 def test_get_replay_detail_handles_missing_messages(tmp_path: Path) -> None:
     db = tmp_path / "state.db"
     _make_state_db(db)
