@@ -1,0 +1,166 @@
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from backend.collectors import patterns
+
+
+@pytest.fixture(autouse=True)
+def _fresh_memo(monkeypatch):
+    monkeypatch.setattr(patterns, "_memo", patterns._FactsMemo())
+
+
+def _make_db(path: Path, sessions: int = 6) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, title TEXT, started_at REAL,
+            message_count INTEGER, tool_call_count INTEGER
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT, tool_calls TEXT, timestamp REAL NOT NULL
+        );
+        CREATE INDEX idx_messages_session ON messages(session_id, timestamp);
+        """
+    )
+    for n in range(sessions):
+        conn.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?, 0, 0)", (f"s{n}", f"title {n}", 1000.0 + n)
+        )
+        _add_turn(conn, f"s{n}", "fix the bug", "abc")
+    conn.commit()
+    return conn
+
+
+def _add_turn(conn: sqlite3.Connection, sid: str, prompt: str, tools: str) -> None:
+    calls = json.dumps([{"function": {"name": name}} for name in tools])
+    conn.executemany(
+        "INSERT INTO messages (session_id, role, content, tool_calls, timestamp)"
+        " VALUES (?, ?, ?, ?, 5)",
+        [(sid, "user", prompt, None), (sid, "assistant", "", calls)],
+    )
+    conn.execute("UPDATE sessions SET message_count = message_count + 2 WHERE id = ?", (sid,))
+    conn.commit()
+
+
+def _from_scratch(path: Path) -> patterns.PatternsState:
+    kept, patterns._memo = patterns._memo, patterns._FactsMemo()
+    try:
+        return patterns._do_collect_patterns(str(path))
+    finally:
+        patterns._memo = kept
+
+
+def test_patterns_follow_every_kind_of_change(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 0)
+    db = tmp_path / "state.db"
+    conn = _make_db(db)
+    backup = sqlite3.connect(":memory:")
+    conn.backup(backup)
+
+    def restore_and_grow_past_the_old_end() -> None:
+        # Same file, and the ids lost in the restore are handed out again.
+        backup.backup(conn)
+        for _ in range(3):
+            _add_turn(conn, "s5", "deploy", "xyz")
+
+    def replace_file() -> None:
+        _make_db(tmp_path / "other.db", sessions=2).close()
+        os.replace(tmp_path / "other.db", db)
+
+    changes = [
+        lambda: _add_turn(conn, "s1", "explain", "abca"),
+        lambda: conn.execute("UPDATE sessions SET title = 'refactor' WHERE id = 's2'"),
+        lambda: conn.execute("INSERT INTO sessions VALUES ('new', 'docs', 1.0, 0, 0)"),
+        lambda: conn.execute("DELETE FROM messages WHERE id = 1"),
+        lambda: conn.execute("DELETE FROM messages WHERE session_id = 's3'"),
+        lambda: conn.execute("DELETE FROM sessions WHERE id IN ('s3', 's4')"),
+        restore_and_grow_past_the_old_end,
+        replace_file,
+    ]
+    patterns._do_collect_patterns(str(db))
+    for number, change in enumerate(changes):
+        change()
+        conn.commit()
+        state = patterns._do_collect_patterns(str(db))
+        assert state == _from_scratch(db), f"change {number}"
+        assert state.total_user_messages > 0
+
+
+def test_patterns_reads_only_changed_sessions(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 0)
+    db = tmp_path / "state.db"
+    conn = _make_db(db)
+    reads = []
+    read_facts = patterns._read_facts
+
+    def spy(conn, titles, only):
+        reads.append(only)
+        return read_facts(conn, titles, only)
+
+    monkeypatch.setattr(patterns, "_read_facts", spy)
+    patterns._do_collect_patterns(str(db))
+    _add_turn(conn, "s2", "deploy", "abc")
+    patterns._do_collect_patterns(str(db))
+
+    assert sorted(reads[0]) == ["s0", "s1", "s2", "s3", "s4", "s5"]
+    assert reads[1:] == [["s2"]]
+
+
+def test_patterns_in_place_edit_of_old_message_appears_after_max_age(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 2)
+    db = tmp_path / "state.db"
+    conn = _make_db(db)
+
+    def prompts() -> dict[str, int]:
+        state = patterns._do_collect_patterns(str(db))
+        return {p.pattern: p.count for p in state.repeated_prompts}
+
+    assert prompts() == {"fix the bug": 6}
+    conn.execute("UPDATE messages SET content = 'edited' WHERE role = 'user'")
+    conn.commit()
+    # Only the session with the newest messages is read again before that.
+    assert prompts() == {"fix the bug": 5}
+    patterns._memo.created -= patterns.MEMO_MAX_AGE
+    assert prompts() == {"edited": 6}
+
+
+def test_patterns_ties_keep_session_order(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    conn = _make_db(db, sessions=0)
+    for sid, started, tools in (("b", 3.0, "xyz"), ("c", 2.0, "pqr"), ("a", 1.0, "mno")):
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, 0, 0)", (sid, f"fix {sid}", started))
+        _add_turn(conn, sid, "fix it", tools)
+
+    state = patterns._do_collect_patterns(str(db))
+
+    # Examples: newest session first. Equal workflows: by session id.
+    assert state.clusters[0].example_titles == ["fix b", "fix c", "fix a"]
+    assert ["".join(w.tool_sequence) for w in state.tool_workflows] == ["mno", "xyz", "pqr"]
+
+
+def test_patterns_accept_null_session_ids(tmp_path: Path) -> None:
+    # Old schemas allow them; they must neither raise nor vanish on the second,
+    # incremental read
+    path = tmp_path / "state.db"
+    conn = _make_db(path, sessions=1)
+    conn.executescript(
+        """
+        ALTER TABLE messages RENAME TO strict;
+        CREATE TABLE messages AS SELECT * FROM strict;
+        """
+    )
+    _add_turn(conn, None, "lost prompt", "xyz")
+
+    for _ in range(2):
+        state = patterns._do_collect_patterns(str(path))
+        assert state.total_user_messages == 2
+        assert [w.tool_sequence for w in state.tool_workflows] == [list("xyz"), list("abc")]
+    conn.close()
