@@ -21,6 +21,35 @@ const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${win
 const HEALTH_DEBOUNCE_MS = 750
 const HEALTH_MIN_REFRESH_MS = 3000
 
+// Paths that changed while the page was hidden, refetched once when it is shown.
+const missedPaths = new Set<string>()
+
+// Refetch matching keys, or remember the path while the page is hidden.
+function revalidatePath(path: string) {
+  if (document.visibilityState === 'hidden') {
+    missedPaths.add(path)
+    return
+  }
+  mutate(
+    (key) => typeof key === 'string' && key.startsWith(path),
+    undefined,
+    {
+      revalidate: true,
+      rollbackOnError: true,
+      populateCache: true,
+    }
+  )
+}
+
+// Call `mutate` with the filter only: passing `undefined` as data would clear
+// cached panels that are not open, and some cannot render without data.
+function catchUp() {
+  if (document.visibilityState === 'hidden') return
+  const paths = [...missedPaths]
+  missedPaths.clear()
+  mutate((key) => typeof key === 'string' && paths.some((path) => key.startsWith(path)))
+}
+
 export function useWebSocket(): UseWebSocketReturn {
   const [status, setStatus] = useState<WebSocketStatus>('disconnected')
   const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null)
@@ -34,8 +63,6 @@ export function useWebSocket(): UseWebSocketReturn {
   const connectRef = useRef<() => void>(() => {})
 
   const revalidateHealth = useCallback(() => {
-    if (document.visibilityState === 'hidden') return
-
     const now = Date.now()
     const elapsed = now - lastHealthRefreshRef.current
     const delay = elapsed >= HEALTH_MIN_REFRESH_MS
@@ -46,18 +73,20 @@ export function useWebSocket(): UseWebSocketReturn {
       clearTimeout(healthRefreshTimeoutRef.current)
     }
 
+    if (document.visibilityState === 'hidden') {
+      revalidatePath('/api/health')
+      return
+    }
+
     healthRefreshTimeoutRef.current = setTimeout(() => {
       lastHealthRefreshRef.current = Date.now()
-      mutate(
-        (key) => typeof key === 'string' && key.startsWith('/api/health'),
-        undefined,
-        {
-          revalidate: true,
-          rollbackOnError: true,
-          populateCache: true,
-        }
-      )
+      revalidatePath('/api/health')
     }, delay)
+  }, [])
+
+  useEffect(() => {
+    document.addEventListener('visibilitychange', catchUp)
+    return () => document.removeEventListener('visibilitychange', catchUp)
   }, [])
 
   const connect = useCallback(() => {
@@ -70,6 +99,11 @@ export function useWebSocket(): UseWebSocketReturn {
 
     ws.onopen = () => {
       setStatus('connected')
+      // Changes made while the socket was down were never announced.
+      if (reconnectAttemptsRef.current > 0) {
+        missedPaths.add('/api')
+        catchUp()
+      }
       reconnectAttemptsRef.current = 0
     }
 
@@ -116,28 +150,12 @@ export function useWebSocket(): UseWebSocketReturn {
 
             const path = typeToPath[dataType]
             if (path) {
-              mutate(
-                (key) => typeof key === 'string' && key.startsWith(`/api${path}`),
-                undefined,
-                {
-                  revalidate: true,
-                  rollbackOnError: true,
-                  populateCache: true,
-                }
-              )
+              revalidatePath(`/api${path}`)
             }
           })
 
           // Also revalidate dashboard silently
-          mutate(
-            (key) => typeof key === 'string' && key.startsWith('/api/dashboard'),
-            undefined,
-            {
-              revalidate: true,
-              rollbackOnError: true,
-              populateCache: true,
-            }
-          )
+          revalidatePath('/api/dashboard')
         }
       } catch (err) {
         console.warn('[WS] Failed to parse message:', err)
