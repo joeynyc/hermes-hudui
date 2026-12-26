@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from backend.cache import get_cache_stats, clear_cache
+from backend.collectors.patterns import clear_memo
 
 router = APIRouter()
 
@@ -17,4 +18,5 @@ def cache_stats():
 def cache_clear():
     """Clear all caches. Returns count of entries cleared."""
     count = clear_cache()
+    clear_memo()
     return {"cleared": count}

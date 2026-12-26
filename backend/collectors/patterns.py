@@ -23,11 +23,7 @@ from .models import (
 )
 from .utils import default_hermes_dir, parse_timestamp, safe_get
 
-# Reread everything this often: bounds how long an in-place edit of an old
-# message can stay unseen.
 MEMO_MAX_AGE = 3600  # seconds
-RECENT_MESSAGES = 200  # Hermes may still rewrite the prompt it is working on
-MAX_PARTIAL_READ = 500  # sessions; beyond this one full read is as fast
 
 # First match wins
 _CLUSTERS = [
@@ -144,54 +140,54 @@ def _top_trigrams(sequences: Iterable[Sequence[str]], n: int = 10) -> list[ToolW
 class _SessionFacts(NamedTuple):
     """What the report needs from the messages of one session."""
 
-    label: str
-    prompt: str | None  # first prompt, normalized; None if there is none
-    example: str
+    first_prompt: int | None  # message id; the text is read on every request
     user_messages: int
     tools: tuple[str, ...]
 
 
-def _read_facts(
-    conn: sqlite3.Connection, titles: dict[str, str], only: list[str] | None
-) -> dict[str, _SessionFacts]:
-    """Read the messages of the given sessions, or of all of them for None."""
-    chosen, params = "", ()
-    if only is not None:
-        chosen, params = f"AND session_id IN ({','.join('?' * len(only))})", only
+class _Memo(NamedTuple):
+    source: tuple
+    created: float
+    total: int  # messages
+    last_row: tuple | None
+    facts: dict[str, _SessionFacts]
 
-    first = dict(
-        conn.execute(
-            f"""
-            SELECT session_id, content FROM (
-                SELECT session_id, content,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY session_id ORDER BY timestamp ASC, rowid
-                       ) AS rn
-                FROM messages WHERE role = 'user' {chosen}
-            ) WHERE rn = 1
-            """,
-            params,
-        )
-    )
-    user_messages = dict(
-        conn.execute(
-            f"""
-            SELECT session_id, COUNT(*) FROM messages
-            WHERE role = 'user' {chosen} GROUP BY session_id
-            """,
-            params,
-        )
-    )
+
+_memo: _Memo | None = None  # only of the database read last
+_labels: dict[int, str] = {}  # by hash of prompt and title, of the last request
+_memo_lock = threading.Lock()
+
+
+def clear_memo() -> None:
+    """Read every message again on the next request."""
+    global _memo
+    with _memo_lock:
+        _memo = None
+
+
+def _read_facts(
+    conn: sqlite3.Connection, only: list[str] | None = None
+) -> dict[str, _SessionFacts]:
+    """Read the messages of the given sessions, or of all of them."""
+    chosen = "" if only is None else "AND session_id IN (SELECT value FROM json_each(?))"
+    first: dict[str, int] = {}
+    user_messages: Counter = Counter()
     tools: dict[str, list[str]] = defaultdict(list)
     names: dict[str, str] = {}  # one string per tool instead of one per call
-    for sid, tc_json in conn.execute(
+    for sid, message_id, is_user, tc_json in conn.execute(
         f"""
-        SELECT session_id, tool_calls FROM messages
-        WHERE tool_calls IS NOT NULL AND tool_calls != '' {chosen}
+        SELECT session_id, rowid, role = 'user', tool_calls
+        FROM messages
+        WHERE (role = 'user' OR (tool_calls IS NOT NULL AND tool_calls != '')) {chosen}
         ORDER BY session_id, timestamp ASC, rowid
         """,
-        params,
+        () if only is None else (json.dumps(only),),
     ):
+        if is_user:
+            first.setdefault(sid, message_id)
+            user_messages[sid] += 1
+        if not tc_json:
+            continue
         try:
             calls = json.loads(tc_json)
             if isinstance(calls, list):
@@ -201,114 +197,62 @@ def _read_facts(
                         tools[sid].append(names.setdefault(name, name))
         except Exception:
             continue
-
-    facts = {}
-    for sid in titles.keys() | user_messages.keys() | tools.keys() if only is None else only:
-        first_msg = first.get(sid) or ""
-        facts[sid] = _SessionFacts(
-            label=_classify(f"{first_msg} {titles.get(sid) or ''}"),
-            prompt=_normalize_prompt(first_msg) if first_msg else None,
-            example=first_msg[:50],
-            user_messages=user_messages.get(sid, 0),
-            tools=tuple(tools.get(sid, ())),
-        )
-    return facts
+    return {
+        sid: _SessionFacts(first.get(sid), user_messages[sid], tuple(tools.get(sid, ())))
+        for sid in first.keys() | tools.keys()
+    }
 
 
-class _FactsMemo:
-    """Facts of every session, reading only the sessions that changed.
+def _message_facts(conn: sqlite3.Connection, source: tuple) -> dict[str, _SessionFacts]:
+    """Facts per session, reading only the sessions with new messages if possible.
 
-    A session is read again when its message count, newest message id or title
-    differs. Editing an old message in place moves none of these, so sessions
-    with recent messages are always read again, and the memo is thrown away
-    after MEMO_MAX_AGE.
+    Hermes adds messages, deletes them and rewrites their text, which is not
+    kept here. It never edits their role, time or tool calls in place; anything
+    else that does is noticed after MEMO_MAX_AGE.
     """
-
-    def __init__(self, source: tuple | None = None) -> None:
-        self.source = source
-        self.created = time.monotonic()
-        self.last_row: tuple | None = None
-        self.counts: dict[str, tuple[int, int]] = {}  # messages, newest id
-        self.titles: dict[str, str] = {}
-        self.facts: dict[str, _SessionFacts] = {}
-
-    def is_valid(self, conn: sqlite3.Connection, source: tuple) -> bool:
-        if source != self.source or time.monotonic() - self.created >= MEMO_MAX_AGE:
-            return False
-        if self.last_row is None:
-            return True
-        # Ids only grow, unless an older copy was restored into the same file.
-        # Then the newest row seen is gone, or its id belongs to another one.
-        row = conn.execute(
-            "SELECT rowid, session_id, timestamp FROM messages WHERE rowid = ?",
-            self.last_row[:1],
-        ).fetchone()
-        return row is not None and tuple(row) == self.last_row
-
-    def _message_counts(self, conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
-        """Message count and newest id of each session."""
-        query = "SELECT session_id, COUNT(*), MAX(rowid) FROM messages {} GROUP BY session_id"
-        if self.last_row:
-            counts = dict(self.counts)
-            # NOT INDEXED: walk the few new rows, not the whole session index.
-            added = conn.execute(
-                query.format("NOT INDEXED WHERE rowid > ?"), self.last_row[:1]
-            )
-            for sid, count, newest in added:
-                counts[sid] = (counts.get(sid, (0, 0))[0] + count, newest)
-            total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            if total == sum(count for count, _ in counts.values()):
-                return counts
-        # First read, or older messages were deleted: count everything.
-        return {sid: (count, newest) for sid, count, newest in conn.execute(query.format(""))}
-
-    def refresh(
-        self, conn: sqlite3.Connection, titles: dict[str, str]
-    ) -> dict[str, _SessionFacts]:
-        counts = self._message_counts(conn)
-        last_row = conn.execute(
-            "SELECT rowid, session_id, timestamp FROM messages ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
-        recent = last_row[0] - RECENT_MESSAGES if last_row else 0
-
-        sessions = counts.keys() | titles.keys()
-        changed = [
-            sid
-            for sid in sessions
-            if sid not in self.facts
-            or counts.get(sid) != self.counts.get(sid)
-            or titles.get(sid) != self.titles.get(sid)
-            or (sid in counts and counts[sid][1] > recent)
-        ]
-        # IN (...) never matches NULL, which old schemas allow as a session id
-        if len(changed) > MAX_PARTIAL_READ or None in changed:
-            facts = _read_facts(conn, titles, None)
+    global _memo
+    with _memo_lock:
+        now = time.monotonic()
+        added = None
+        if _memo and _memo.source == source and now - _memo.created < MEMO_MAX_AGE:
+            last_id = _memo.last_row[0] if _memo.last_row else 0
+            if _message_row(conn, last_id) == _memo.last_row:  # else an older copy was restored
+                # NOT INDEXED: walk the few new rows, not the whole session index
+                added = conn.execute(
+                    "SELECT session_id, COUNT(*), MAX(rowid) FROM messages NOT INDEXED"
+                    " WHERE rowid > ? GROUP BY session_id",
+                    (last_id,),
+                ).fetchall()
+                total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                if total != _memo.total + sum(row[1] for row in added):
+                    added = None  # messages were deleted
+                elif any(row[0] is None for row in added):
+                    added = None  # IN (...) never matches NULL, which old schemas allow
+        if added is None:
+            created = now
+            total, last_id = conn.execute("SELECT COUNT(*), MAX(rowid) FROM messages").fetchone()
+            facts = _read_facts(conn)
         else:
-            facts = {sid: fact for sid, fact in self.facts.items() if sid in sessions}
-            facts.update(_read_facts(conn, titles, changed))
-
-        # Only now that every read succeeded
-        self.last_row = tuple(last_row) if last_row else None
-        self.counts, self.titles, self.facts = counts, titles, facts
+            created = _memo.created
+            last_id = max((row[2] for row in added), default=last_id)
+            facts = _memo.facts
+            if added:
+                facts = facts | _read_facts(conn, [row[0] for row in added])
+        # Messages written since the count are simply read again next time
+        _memo = _Memo(source, created, total, _message_row(conn, last_id), facts)
         return facts
 
 
-_memo = _FactsMemo()  # only of the database read last, so memory stays bounded
-_memo_lock = threading.Lock()
-
-
-def _collect_facts(
-    conn: sqlite3.Connection, source: tuple, titles: dict[str, str]
-) -> dict[str, _SessionFacts]:
-    global _memo
-    with _memo_lock:
-        if not _memo.is_valid(conn, source):
-            _memo = _FactsMemo(source)
-        return _memo.refresh(conn, titles)
+def _message_row(conn: sqlite3.Connection, message_id: int | None) -> tuple | None:
+    row = conn.execute(
+        "SELECT rowid, session_id, timestamp FROM messages WHERE rowid = ?", (message_id,)
+    ).fetchone()
+    return tuple(row) if row else None
 
 
 def _do_collect_patterns(db_path: str) -> PatternsState:
     """Actually collect pattern analytics (internal, uncached)."""
+    global _labels
     cluster_buckets: dict[str, dict] = {
         label: {"count": 0, "msg_sum": 0, "tool_sum": 0, "titles": []}
         for label, _ in _CLUSTERS
@@ -322,9 +266,7 @@ def _do_collect_patterns(db_path: str) -> PatternsState:
     try:
         stat = os.stat(db_path)
         conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        cur.execute("BEGIN")  # every query below sees the same commit
 
         cur.execute("""
             SELECT id, title, message_count, tool_call_count, started_at
@@ -332,34 +274,46 @@ def _do_collect_patterns(db_path: str) -> PatternsState:
             ORDER BY started_at DESC
         """)
         session_rows = cur.fetchall()
-        facts = _collect_facts(
-            conn,
-            (db_path, stat.st_dev, stat.st_ino),
-            {row["id"]: row["title"] for row in session_rows},
+        facts = _message_facts(conn, (db_path, stat.st_dev, stat.st_ino))
+        first_prompts = [f.first_prompt for f in facts.values() if f.first_prompt is not None]
+        prompts = dict(
+            conn.execute(
+                "SELECT session_id, content FROM messages"
+                " WHERE rowid IN (SELECT value FROM json_each(?))",
+                (json.dumps(first_prompts),),
+            ).fetchall()
         )
 
         # Task clustering + repeated prompts
+        known_labels, labels = _labels, {}
         for sid, title, msg_count, tool_count, started_at in session_rows:
             try:
-                fact = facts[sid]
+                first_msg = prompts.get(sid) or ""
+                title = title or ""
                 started = parse_timestamp(started_at) or datetime.now()
 
-                bucket = cluster_buckets[fact.label]
+                combined = f"{first_msg} {title}"
+                text_hash = hash(combined)
+                label = known_labels.get(text_hash) or _classify(combined)
+                labels[text_hash] = label
+                bucket = cluster_buckets[label]
                 bucket["count"] += 1
                 bucket["msg_sum"] += msg_count or 0
                 bucket["tool_sum"] += tool_count or 0
-                if fact.prompt is not None:
-                    if len(bucket["titles"]) < 3:
-                        bucket["titles"].append(title or fact.example)
+                if first_msg and len(bucket["titles"]) < 3:
+                    bucket["titles"].append(title or first_msg[:50])
 
-                    norm = fact.prompt
+                if first_msg:
+                    norm = _normalize_prompt(first_msg)
                     prompt_counts[norm] += 1
                     if norm not in prompt_last_seen or started > prompt_last_seen[norm]:
                         prompt_last_seen[norm] = started
             except Exception:
                 continue
+        _labels = labels
 
         # Hourly activity
+        cur.row_factory = sqlite3.Row
         cur.execute("""
             SELECT CAST(strftime('%H', started_at, 'unixepoch', 'localtime') AS INTEGER) as hour,
                    COUNT(*) as sessions,
@@ -384,7 +338,7 @@ def _do_collect_patterns(db_path: str) -> PatternsState:
         return PatternsState()
     finally:
         if conn:
-            conn.close()  # also ends the read transaction
+            conn.close()
 
     clusters = []
     for label, bucket in cluster_buckets.items():
@@ -419,7 +373,7 @@ def _do_collect_patterns(db_path: str) -> PatternsState:
         for h in range(24)
     ]
     # In session id order, as SQLite sorts it: NULL first
-    by_id = sorted(facts, key=lambda sid: (sid is not None, sid))
+    by_id = sorted(facts, key=lambda sid: sid or "")
     workflows = _top_trigrams(facts[sid].tools for sid in by_id)
 
     return PatternsState(

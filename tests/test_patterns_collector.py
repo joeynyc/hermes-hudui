@@ -5,12 +5,13 @@ from pathlib import Path
 
 import pytest
 
+from backend.api.cache import cache_clear
 from backend.collectors import patterns
 
 
 @pytest.fixture(autouse=True)
-def _fresh_memo(monkeypatch):
-    monkeypatch.setattr(patterns, "_memo", patterns._FactsMemo())
+def _fresh_memo():
+    patterns.clear_memo()
 
 
 def _make_db(path: Path, sessions: int = 6) -> sqlite3.Connection:
@@ -49,15 +50,14 @@ def _add_turn(conn: sqlite3.Connection, sid: str, prompt: str, tools: str) -> No
 
 
 def _from_scratch(path: Path) -> patterns.PatternsState:
-    kept, patterns._memo = patterns._memo, patterns._FactsMemo()
+    kept, patterns._memo = patterns._memo, None
     try:
         return patterns._do_collect_patterns(str(path))
     finally:
         patterns._memo = kept
 
 
-def test_patterns_follow_every_kind_of_change(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 0)
+def test_patterns_follow_every_kind_of_change(tmp_path: Path) -> None:
     db = tmp_path / "state.db"
     conn = _make_db(db)
     backup = sqlite3.connect(":memory:")
@@ -77,6 +77,7 @@ def test_patterns_follow_every_kind_of_change(tmp_path: Path, monkeypatch) -> No
         lambda: _add_turn(conn, "s1", "explain", "abca"),
         lambda: conn.execute("UPDATE sessions SET title = 'refactor' WHERE id = 's2'"),
         lambda: conn.execute("INSERT INTO sessions VALUES ('new', 'docs', 1.0, 0, 0)"),
+        lambda: conn.execute("UPDATE messages SET content = 'edited' WHERE id <= 3"),
         lambda: conn.execute("DELETE FROM messages WHERE id = 1"),
         lambda: conn.execute("DELETE FROM messages WHERE session_id = 's3'"),
         lambda: conn.execute("DELETE FROM sessions WHERE id IN ('s3', 's4')"),
@@ -93,43 +94,76 @@ def test_patterns_follow_every_kind_of_change(tmp_path: Path, monkeypatch) -> No
 
 
 def test_patterns_reads_only_changed_sessions(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 0)
     db = tmp_path / "state.db"
     conn = _make_db(db)
     reads = []
     read_facts = patterns._read_facts
 
-    def spy(conn, titles, only):
+    def spy(conn, only=None):
         reads.append(only)
-        return read_facts(conn, titles, only)
+        return read_facts(conn, only)
 
     monkeypatch.setattr(patterns, "_read_facts", spy)
     patterns._do_collect_patterns(str(db))
     _add_turn(conn, "s2", "deploy", "abc")
     patterns._do_collect_patterns(str(db))
 
-    assert sorted(reads[0]) == ["s0", "s1", "s2", "s3", "s4", "s5"]
-    assert reads[1:] == [["s2"]]
+    assert reads == [None, ["s2"]]
 
 
-def test_patterns_in_place_edit_of_old_message_appears_after_max_age(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(patterns, "RECENT_MESSAGES", 2)
+def test_patterns_rewritten_prompt_shows_on_next_read(tmp_path: Path) -> None:
+    # Hermes rewrites prompts in place, also in sessions without new messages
     db = tmp_path / "state.db"
     conn = _make_db(db)
+    patterns._do_collect_patterns(str(db))
 
-    def prompts() -> dict[str, int]:
-        state = patterns._do_collect_patterns(str(db))
-        return {p.pattern: p.count for p in state.repeated_prompts}
-
-    assert prompts() == {"fix the bug": 6}
-    conn.execute("UPDATE messages SET content = 'edited' WHERE role = 'user'")
+    conn.execute("UPDATE messages SET content = 'deploy it' WHERE role = 'user'")
     conn.commit()
-    # Only the session with the newest messages is read again before that.
-    assert prompts() == {"fix the bug": 5}
-    patterns._memo.created -= patterns.MEMO_MAX_AGE
-    assert prompts() == {"edited": 6}
+
+    state = patterns._do_collect_patterns(str(db))
+    assert [(p.pattern, p.count) for p in state.repeated_prompts] == [("deploy it", 6)]
+    assert [c.label for c in state.clusters] == ["config/ops"]
+
+
+@pytest.mark.parametrize("reread", ["clear cache", "max age"])
+def test_patterns_everything_is_read_again(tmp_path: Path, reread: str) -> None:
+    # Hermes never edits tool calls in place, so only these reveal such an edit
+    db = tmp_path / "state.db"
+    conn = _make_db(db)
+    patterns._do_collect_patterns(str(db))
+    calls = json.dumps([{"function": {"name": name}} for name in "xyz"])
+    conn.execute("UPDATE messages SET tool_calls = ? WHERE role = 'assistant'", (calls,))
+    conn.commit()
+
+    if reread == "clear cache":
+        cache_clear()
+    else:
+        created = patterns._memo.created - patterns.MEMO_MAX_AGE
+        patterns._memo = patterns._memo._replace(created=created)
+
+    state = patterns._do_collect_patterns(str(db))
+    assert [w.tool_sequence for w in state.tool_workflows] == [list("xyz")]
+
+
+def test_patterns_does_not_block_writers_between_queries(tmp_path: Path, monkeypatch) -> None:
+    # Without WAL, a read transaction around all queries would lock Hermes out
+    db = tmp_path / "state.db"
+    _make_db(db).close()
+    writer = sqlite3.connect(db, timeout=0)
+    written = []
+    parse_timestamp = patterns.parse_timestamp
+
+    def write_meanwhile(value):
+        if not written:
+            _add_turn(writer, "s0", "deploy", "abc")
+            written.append(True)
+        return parse_timestamp(value)
+
+    monkeypatch.setattr(patterns, "parse_timestamp", write_meanwhile)
+    patterns._do_collect_patterns(str(db))
+
+    assert written
+    assert patterns._do_collect_patterns(str(db)) == _from_scratch(db)
 
 
 def test_patterns_ties_keep_session_order(tmp_path: Path) -> None:
