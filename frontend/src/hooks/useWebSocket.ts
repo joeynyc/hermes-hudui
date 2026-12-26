@@ -21,6 +21,12 @@ const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${win
 const HEALTH_DEBOUNCE_MS = 750
 const HEALTH_MIN_REFRESH_MS = 3000
 
+// Refetch matching keys now if mounted, otherwise on their next mount. Call
+// `mutate` with the filter only: passing `undefined` as data clears the cache.
+function revalidatePath(path: string) {
+  mutate((key) => typeof key === 'string' && key.startsWith(path))
+}
+
 export function useWebSocket(): UseWebSocketReturn {
   const [status, setStatus] = useState<WebSocketStatus>('disconnected')
   const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null)
@@ -48,15 +54,7 @@ export function useWebSocket(): UseWebSocketReturn {
 
     healthRefreshTimeoutRef.current = setTimeout(() => {
       lastHealthRefreshRef.current = Date.now()
-      mutate(
-        (key) => typeof key === 'string' && key.startsWith('/api/health'),
-        undefined,
-        {
-          revalidate: true,
-          rollbackOnError: true,
-          populateCache: true,
-        }
-      )
+      revalidatePath('/api/health')
     }, delay)
   }, [])
 
@@ -116,28 +114,12 @@ export function useWebSocket(): UseWebSocketReturn {
 
             const path = typeToPath[dataType]
             if (path) {
-              mutate(
-                (key) => typeof key === 'string' && key.startsWith(`/api${path}`),
-                undefined,
-                {
-                  revalidate: true,
-                  rollbackOnError: true,
-                  populateCache: true,
-                }
-              )
+              revalidatePath(`/api${path}`)
             }
           })
 
           // Also revalidate dashboard silently
-          mutate(
-            (key) => typeof key === 'string' && key.startsWith('/api/dashboard'),
-            undefined,
-            {
-              revalidate: true,
-              rollbackOnError: true,
-              populateCache: true,
-            }
-          )
+          revalidatePath('/api/dashboard')
         }
       } catch (err) {
         console.warn('[WS] Failed to parse message:', err)
