@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import ipaddress
 import logging
 import os
@@ -256,6 +257,8 @@ async def lifespan(app: FastAPI):
     # Startup
     hermes_dir = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     await start_watcher(hermes_dir)
+    # A forced stop (second Ctrl+C) skips the shutdown steps after the yield.
+    atexit.register(chat_engine.cleanup_all)
     logger.info(f"Hermes HUD started, watching {hermes_dir}")
 
     yield
