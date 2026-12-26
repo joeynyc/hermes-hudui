@@ -199,9 +199,7 @@ def send_and_stream(
         content = f"[Respond in {lang_name}] {content}"
 
     try:
-        streamer = chat_engine.send_message(
-            session_id, content, request.messages[:-1]
-        )
+        streamer = chat_engine.send_message(session_id, content)
     except ChatNotAvailableError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
@@ -212,6 +210,10 @@ def send_and_stream(
         for event in streamer.iter_events():
             yield streamer.to_sse(event)
         yield "data: [DONE]\n\n"
+        # Not reached if the client left early, and a stopped stream ends without
+        # sending everything. Its tool calls then come with the next answer.
+        if streamer.last_row and not streamer._stopped.is_set():
+            session.delivered_row = streamer.last_row
 
     return _ChatStreamingResponse(
         session_id,

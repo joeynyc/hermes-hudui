@@ -11,10 +11,9 @@ import subprocess
 import threading
 import time
 import uuid
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
 from .models import (
@@ -37,48 +36,42 @@ _WARNING_RE = re.compile(r"^⚠")
 
 
 def _emit_tool_events(
-    streamer: "ChatStreamer", hermes_session_id: str, history: Sequence[dict] = ()
+    streamer: "ChatStreamer",
+    hermes_session_id: str,
+    delivered_row: tuple[int, float] | None = None,
 ) -> None:
-    """Emit the hermes session's tool calls and reasoning that the page does not show yet.
+    """Emit the hermes session's tool calls and reasoning after ``delivered_row``.
 
-    ``history`` is the page's own copy of the conversation (AI SDK UI messages).
-    Each item in it cancels out one identical item from state.db, so anything
-    the page missed or cannot match is sent, at worst a second time.
+    That row is only trusted while state.db still holds it for this session.
+    Otherwise the session is new, or the file was recreated and ids started
+    over, and everything is emitted: repeating is better than losing.
     """
-    shown: defaultdict[tuple, list] = defaultdict(list)
-    for message in history:
-        for part in message.get("parts") or []:
-            if not isinstance(part, dict):
-                continue
-            if part.get("type") == "reasoning":
-                shown[("reasoning",)].append(part.get("text"))
-            elif part.get("state") == "output-available":
-                shown[(part.get("type"), part.get("toolCallId"))].append(
-                    part.get("input")
-                )
-
-    def already_shown(key: tuple, value: object) -> bool:
-        if value not in shown[key]:
-            return False
-        shown[key].remove(value)
-        return True
-
+    row_id, timestamp = delivered_row or (None, None)
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages
+                """SELECT rowid AS id, timestamp, tool_calls, reasoning
+                   FROM messages
                    WHERE session_id = ?
+                     AND rowid > IFNULL(
+                         (SELECT rowid FROM messages
+                          WHERE rowid = ? AND session_id = ? AND timestamp = ?), 0
+                     )
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
                    ORDER BY timestamp ASC""",
-                (hermes_session_id,),
+                (hermes_session_id, row_id, hermes_session_id, timestamp),
             ).fetchall()
         finally:
             conn.close()
     except Exception:
         return
+
+    if rows:
+        newest = max(rows, key=lambda row: row["id"])
+        streamer.last_row = (newest["id"], newest["timestamp"])
 
     # Emit every distinct reasoning block in timestamp order (interleaved with
     # tool calls), not just the first — multi-step agents write reasoning per
@@ -86,11 +79,7 @@ def _emit_tool_events(
     emitted_reasoning: set[str] = set()
     for row in rows:
         reasoning = row["reasoning"]
-        if (
-            reasoning
-            and not already_shown(("reasoning",), reasoning)
-            and reasoning not in emitted_reasoning
-        ):
+        if reasoning and reasoning not in emitted_reasoning:
             streamer.emit_reasoning(reasoning)
             emitted_reasoning.add(reasoning)
 
@@ -109,8 +98,6 @@ def _emit_tool_events(
                         args = json.loads(fn.get("arguments", "{}"))
                     except Exception:
                         args = {}
-                    if already_shown((f"tool-{name}", tool_id), args):
-                        continue
                     streamer.emit_tool_start(tool_id, name, args)
                     streamer.emit_tool_end(tool_id)
             except Exception:
@@ -275,12 +262,8 @@ class ChatEngine:
         self,
         session_id: str,
         content: str,
-        history: Sequence[dict] = (),
     ) -> ChatStreamer:
-        """Send a message using hermes chat -q -Q and stream stdout.
-
-        ``history`` holds the messages the page already shows.
-        """
+        """Send a message using hermes chat -q -Q and stream stdout."""
         streamer = ChatStreamer()
         run_id = str(uuid.uuid4())
         with self._state_lock:
@@ -293,10 +276,6 @@ class ChatEngine:
             previous_streamer = self._streamers.get(session_id)
             previous_process = self._processes.get(session_id)
             self._streamers[session_id] = streamer
-
-            if not session.hermes_session_id:
-                session.history_start = len(history)
-            history = history[session.history_start :]
 
             # Update session stats
             session.message_count += 1
@@ -476,7 +455,9 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id, history)
+                    _emit_tool_events(
+                        streamer, hermes_session_id, session.delivered_row
+                    )
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")

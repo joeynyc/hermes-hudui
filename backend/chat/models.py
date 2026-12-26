@@ -72,8 +72,6 @@ class ChatSession:
     profile: Optional[str] = None
     model: Optional[str] = None
     hermes_session_id: Optional[str] = None
-    # How many of the page's messages are older than the hermes session
-    history_start: int = 0
     title: Optional[str] = None
     created_at: datetime = field(default_factory=datetime.now)
     last_activity: datetime = field(default_factory=datetime.now)
@@ -81,6 +79,8 @@ class ChatSession:
     total_tokens: int = 0
     is_active: bool = True
     backend_type: str = "unknown"  # 'direct', 'tmux', 'unavailable'
+    # (id, timestamp) of the newest state.db row delivered to the page
+    delivered_row: Optional[tuple[int, float]] = None
 
 
 @dataclass

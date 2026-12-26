@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.chat.streamer import ChatStreamer
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -324,6 +326,8 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
     import backend.api.chat as chat_api
 
     class FinishedStreamer:
+        last_row = None
+
         def iter_events(self):
             return iter(())
 
@@ -338,7 +342,7 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
         def get_session(self, _session_id):
             return SimpleNamespace(is_active=True)
 
-        def send_message(self, _session_id, _content, _history):
+        def send_message(self, _session_id, _content):
             return self.streamer
 
         def cancel_stream(self, session_id, expected_streamer=None):
@@ -365,6 +369,8 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
 class PipeProcess(FakeProcess):
     """Silent like a thinking Hermes until it finishes or is terminated."""
 
+    hermes_session_id = "hermes-kept"
+
     def __init__(self):
         super().__init__()
         self._exited = threading.Event()
@@ -379,7 +385,7 @@ class PipeProcess(FakeProcess):
     def _stderr(self):
         self._exited.wait(timeout=5)
         if not self.terminated:
-            yield b"session_id: hermes-kept\n"
+            yield f"session_id: {self.hermes_session_id}\n".encode()
 
     def finish(self):
         self._output = [b"late ", b"answer\n"]
@@ -413,7 +419,6 @@ class DroppedStream:
         self.ws = ws_module.WebSocketManager()
         self.page = Page()
         self.streams = []
-        self.history = []
 
         def popen(cmd, **_kwargs):
             self.commands.append(cmd)
@@ -433,10 +438,7 @@ class DroppedStream:
     async def open(self, spec_version="2.3"):
         """Send a message; return the function that drops its connection."""
         request = self.api.AISDKSendRequest(
-            messages=[
-                *self.history,
-                {"role": "user", "parts": [{"type": "text", "text": "hi"}]},
-            ]
+            messages=[{"role": "user", "parts": [{"type": "text", "text": "hi"}]}]
         )
         count = len(self.processes)
         response = await asyncio.to_thread(
@@ -601,100 +603,57 @@ def test_stop_ends_a_dropped_run_without_waiting(monkeypatch):
 
 
 class ToolChat(DroppedStream):
-    """A chat whose turns write to state.db and whose page sends its history back."""
+    """A chat whose turns write tool calls to state.db."""
 
     def __init__(self, monkeypatch, tmp_path):
         super().__init__(monkeypatch)
+        self.clock = 0
         self.db = tmp_path / "state.db"
         _seed_state_db(self.db, [])
         monkeypatch.setattr(
             "backend.chat.engine.default_hermes_dir", lambda *args: str(tmp_path)
         )
 
-    def write(self, *steps):
-        """Append rows as Hermes does; a step is (call id, arguments, reasoning)."""
+    def write(self, *calls, session_id="hermes-kept"):
+        """Append one row per tool call, as Hermes does during a turn."""
         conn = sqlite3.connect(str(self.db))
-        for call_id, arguments, reasoning in steps:
-            function = {"name": "f", "arguments": json.dumps(arguments)}
-            calls = json.dumps([{"id": call_id, "function": function}])
+        for call in calls:
+            self.clock += 1
             conn.execute(
-                "INSERT INTO messages SELECT 'hermes-kept', ?, ?, COUNT(*) FROM messages",
-                (calls, reasoning),
+                "INSERT INTO messages VALUES (?, ?, NULL, ?)",
+                (
+                    session_id,
+                    json.dumps([{"id": call, "function": {"name": "f"}}]),
+                    self.clock,
+                ),
             )
         conn.commit()
         conn.close()
 
-    async def turn(self, *steps):
-        """Run a whole turn; return the new steps as the page receives them."""
+    async def turn(self, *calls):
+        """Run a whole turn; return the tool calls its answer carries."""
         await self.open()
-        self.write(*steps)
+        self.write(*calls)
+        return await self.finish()
+
+    async def finish(self):
         self.processes[-1].finish()
         await asyncio.wait([self.streams[-1]], timeout=2)
-        return self.receive()
-
-    def receive(self):
-        """Add the answer to the page's history like the AI SDK does."""
         body = b"".join(m.get("body", b"") for m in self.sent).decode()
-        parts, steps, reasoning = [], [], None
-        for line in body.split("\n"):
-            event = json.loads(line[6:]) if '{"' in line else {"type": None}
-            if event["type"] == "reasoning-delta":
-                reasoning = event["delta"]
-                parts.append({"type": "reasoning", "text": reasoning})
-            elif event["type"] == "tool-input-available":
-                call_id, arguments = event["toolCallId"], event["input"]
-                part = {
-                    "type": f"tool-{event['toolName']}",
-                    "toolCallId": call_id,
-                    "state": "input-available",
-                    "input": arguments,
-                }
-                parts.append(part)
-                steps.append((call_id, arguments, reasoning))
-                reasoning = None
-            elif event["type"] == "tool-output-available":
-                part["state"] = "output-available"
-        self.history.append({"role": "assistant", "parts": parts})
-        return steps
+        events = [json.loads(line[6:]) for line in body.split("\n") if '{"' in line]
+        return [e["toolCallId"] for e in events if e["type"] == "tool-input-start"]
 
 
-def test_resumed_turn_sends_only_what_the_page_lacks(monkeypatch, tmp_path):
+def test_resumed_turn_sends_only_new_tool_calls(monkeypatch, tmp_path):
     chat = ToolChat(monkeypatch, tmp_path)
-    first = [("a", {"n": 1.0}, "think"), ("b", {}, "more")]
-    # Same id, arguments and reasoning as before, but a new call.
-    second = [("a", {"n": 1.0}, "think"), ("c", {}, None)]
 
     async def scenario():
-        assert await chat.turn(*first) == first
-        # Browsers send 1.0 back as 1.
-        chat.history = json.loads(json.dumps(chat.history).replace("1.0", "1"))
-        assert await chat.turn(*second) == second
+        assert await chat.turn("a", "b") == ["a", "b"]
+        chat.write("unrelated", session_id="other")
+        # Some providers use the same call id again in every turn.
+        assert await chat.turn("a", "c") == ["a", "c"]
         assert await chat.turn() == []
-
-    chat.run(scenario)
-
-
-def test_history_from_before_a_server_restart_hides_nothing(monkeypatch, tmp_path):
-    chat = ToolChat(monkeypatch, tmp_path)
-    step = ("call_0", {}, "think")  # some providers number calls from 0 every time
-    chat.history = [
-        {
-            "role": "assistant",
-            "parts": [
-                {"type": "reasoning", "text": "think"},
-                {
-                    "type": "tool-f",
-                    "toolCallId": "call_0",
-                    "state": "output-available",
-                    "input": {},
-                },
-            ],
-        }
-    ] * 3
-
-    async def scenario():
-        assert await chat.turn(step) == [step]
-        assert await chat.turn(step) == [step]
+        assert await chat.turn("d") == ["d"]
 
     chat.run(scenario)
 
@@ -704,68 +663,71 @@ def test_tool_calls_of_an_unseen_turn_come_with_the_next_answer(
     monkeypatch, tmp_path, how
 ):
     chat = ToolChat(monkeypatch, tmp_path)
-    a, missed, b, c = ((name, {}, None) for name in ("a", "missed", "b", "c"))
 
     async def scenario():
-        assert await chat.turn(a) == [a]
+        assert await chat.turn("a") == ["a"]
         drop = await chat.open()
-        chat.write(missed)
+        chat.write("missed")
         await drop()
         if how == "finished unseen":
             chat.processes[-1].finish()
             await chat.until(lambda: not chat.api._abandon_checks)
         elif how == "stopped":
             chat.api.cancel_stream(chat.session.id)
-        assert await chat.turn(b) == [missed, b]
-        assert await chat.turn(c) == [c]
+        assert await chat.turn("b") == ["missed", "b"]
+        assert await chat.turn("c") == ["c"]
 
     chat.run(scenario)
 
 
-def test_tool_call_that_never_finished_on_the_page_is_sent_again(monkeypatch, tmp_path):
+def test_stream_stopped_while_sending_tool_calls_is_not_delivered(
+    monkeypatch, tmp_path
+):
     chat = ToolChat(monkeypatch, tmp_path)
-    a, b = ("a", {}, None), ("b", {}, None)
 
     async def scenario():
-        await chat.turn(a)
-        # The connection broke between the call and its result.
-        chat.history[-1]["parts"][-1]["state"] = "input-available"
-        assert await chat.turn(b) == [a, b]
+        with monkeypatch.context() as patch:
+            patch.setattr(ChatStreamer, "emit_done", ChatStreamer.stop)
+            await chat.turn("a")
+        assert await chat.turn("b") == ["a", "b"]
 
     chat.run(scenario)
 
 
 def test_recreated_state_db_does_not_hide_tool_calls(monkeypatch, tmp_path):
     chat = ToolChat(monkeypatch, tmp_path)
-    a, b, c, d = ((name, {}, None) for name in "abcd")
 
     async def scenario():
-        assert await chat.turn(a, b) == [a, b]
+        assert await chat.turn("a", "b") == ["a", "b"]
         await chat.open()
-        chat.db.unlink()  # ids and timestamps start over during the turn
+        chat.db.unlink()
         _seed_state_db(chat.db, [])
-        chat.write(c, d)
-        chat.processes[-1].finish()
-        await asyncio.wait([chat.streams[-1]], timeout=2)
-        assert chat.receive() == [c, d]
+        # Ids start over and pass the delivered one within the same turn.
+        chat.write("other", session_id="other")
+        chat.write("c", "d", "e")
+        assert await chat.finish() == ["c", "d", "e"]
+        assert await chat.turn("f") == ["f"]
 
     chat.run(scenario)
 
 
-def test_rows_copied_by_compression_never_hide_a_new_tool_call(monkeypatch, tmp_path):
+def test_session_that_another_client_moved_is_sent_whole(monkeypatch, tmp_path):
     chat = ToolChat(monkeypatch, tmp_path)
-    a, b, c = ((name, {}, None) for name in "abc")
 
     async def scenario():
-        assert await chat.turn(a) == [a]
-        # In place: the old row stays and its copy gets a new timestamp here.
-        assert await chat.turn(a, b) == [a, b]
-        # Into a new session that starts with copies of the old rows.
-        conn = sqlite3.connect(str(chat.db))
-        conn.execute("DELETE FROM messages")
-        conn.commit()
-        conn.close()
-        assert await chat.turn(a, b, c) == [c]
+        await chat.open()
+        # Another client compresses the chat into a new session meanwhile, so
+        # that session has rows older than the last one of this turn.
+        chat.write("a")
+        chat.write("a", "theirs", session_id="hermes-new")
+        chat.write("b")
+        assert await chat.finish() == ["a", "b"]
+
+        monkeypatch.setattr(PipeProcess, "hermes_session_id", "hermes-new")
+        await chat.open()
+        chat.write("c", session_id="hermes-new")
+        assert await chat.finish() == ["a", "theirs", "c"]
+        assert await chat.turn() == []
 
     chat.run(scenario)
 
