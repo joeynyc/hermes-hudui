@@ -24,25 +24,17 @@ const HEALTH_MIN_REFRESH_MS = 3000
 // Paths that changed while the page was hidden, refetched once when it is shown.
 const missedPaths = new Set<string>()
 
-// Refetch matching keys, or remember the path while the page is hidden.
+// Refetch matching keys now if mounted, otherwise on their next mount, or
+// remember the path while the page is hidden. Call `mutate` with the filter
+// only: passing `undefined` as data clears the cache.
 function revalidatePath(path: string) {
   if (document.visibilityState === 'hidden') {
     missedPaths.add(path)
     return
   }
-  mutate(
-    (key) => typeof key === 'string' && key.startsWith(path),
-    undefined,
-    {
-      revalidate: true,
-      rollbackOnError: true,
-      populateCache: true,
-    }
-  )
+  mutate((key) => typeof key === 'string' && key.startsWith(path))
 }
 
-// Call `mutate` with the filter only: passing `undefined` as data would clear
-// cached panels that are not open, and some cannot render without data.
 function catchUp() {
   if (document.visibilityState === 'hidden') return
   const paths = [...missedPaths]
