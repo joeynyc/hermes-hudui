@@ -218,7 +218,9 @@ def iter_recent_sessions(
 
 
 def _do_collect_sessions(
-    db_path: str, session_limit: int = SESSION_LIST_LIMIT
+    db_path: str,
+    session_limit: int = SESSION_LIST_LIMIT,
+    totals_only: bool = False,
 ) -> SessionsState:
     """Actually read sessions from SQLite (internal, uncached)."""
     sessions: list[SessionInfo] = []
@@ -234,7 +236,8 @@ def _do_collect_sessions(
         columns = _table_columns(cursor, "sessions")
         human_session_where = _human_session_where(columns)
 
-        sessions.extend(iter_recent_sessions(conn, session_limit))
+        if not totals_only:
+            sessions.extend(iter_recent_sessions(conn, session_limit))
 
         cursor.execute(
             """
@@ -298,10 +301,12 @@ def _do_collect_sessions(
 
         conn.close()
     except Exception:
+        if totals_only:
+            raise  # a failed refresh must not replace good totals with zeros
         logger.warning("Error reading sessions from state.db", exc_info=True)
 
     # Tool usage
-    tool_usage = _extract_tool_usage(db_path)
+    tool_usage = {} if totals_only else _extract_tool_usage(db_path)
 
     return SessionsState(
         sessions=sessions,
@@ -311,6 +316,14 @@ def _do_collect_sessions(
         earliest_started_at=earliest_started_at,
         latest_started_at=latest_started_at,
     )
+
+
+def collect_session_totals(hermes_dir: str | None = None) -> SessionsState:
+    """Collect totals without the session list and tool usage: quick, so not cached."""
+    db_path = Path(default_hermes_dir(hermes_dir)) / "state.db"
+    if not db_path.exists():
+        return SessionsState()
+    return _do_collect_sessions(str(db_path), totals_only=True)
 
 
 def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
