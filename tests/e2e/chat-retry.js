@@ -122,7 +122,7 @@ async function main() {
     assert.deepEqual(writes, Array.from({ length: 3 }, () => ['POST', messageURL]))
     assert.deepEqual(sends.map(body => [body.id, body.trigger, body.messages.at(-1).parts[0].text]),
       [toolPrompt, errorPrompt, followUp].map(prompt => [session.id, 'submit-message', prompt]))
-    assert.equal(sends.at(-1).messages[0].id, existing.id)
+    assert.deepEqual(sends.map(body => body.messages.length), [1, 1, 1], 'A send must not upload earlier messages')
     assert.equal(await toolCard.count(), 1)
     assert.equal(toolRuns, 1)
     assert.equal(pageLoads, 1)

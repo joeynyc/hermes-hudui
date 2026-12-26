@@ -117,9 +117,10 @@ function getOrCreateChat(sessionId: string): Chat<UIMessage> {
       transport: new DefaultChatTransport({
         api: `/api/chat/sessions/${sessionId}/message`,
         prepareSendMessagesRequest({ messages, body, id, trigger, messageId }) {
+          // The backend reads only the last message; Hermes keeps the history itself.
           return {
             api: `/api/chat/sessions/${sessionId}/message`,
-            body: { id, messages, trigger, messageId, ...body, lang: langRef.current },
+            body: { id, messages: messages.slice(-1), trigger, messageId, ...body, lang: langRef.current },
           }
         },
       }),
