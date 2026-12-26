@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import backend.collectors.profiles as profile_collector
+from backend.api.cache import cache_clear, cache_stats
 from backend.api.profiles import (
     ProfileCompressionEdit,
     ProfileEditBody,
@@ -31,7 +32,7 @@ CREATE TABLE sessions (
 @pytest.fixture(autouse=True)
 def fake_systemctl(monkeypatch) -> list[list[str]]:
     """Clear reused data and answer systemctl; returns the units of each call."""
-    for cache in ("_status_cache", "_session_stats_cache", "_skill_count_cache"):
+    for cache in ("_skill_counts", "_timed_out_servers"):
         monkeypatch.setattr(profile_collector, cache, {})
     monkeypatch.setattr(profile_collector, "_ALIAS_BIN_DIRS", [])
     calls = []
@@ -51,19 +52,6 @@ def settled_files(monkeypatch) -> None:
     """Make files that were just written count as unchanged for a while."""
     real_time = time.time
     monkeypatch.setattr(profile_collector.time, "time", lambda: real_time() + 60)
-
-
-@pytest.fixture
-def db_opens(monkeypatch) -> list[str]:
-    opened = []
-    connect = sqlite3.connect
-
-    def counting_connect(path, *args, **kwargs):
-        opened.append(path)
-        return connect(path, *args, **kwargs)
-
-    monkeypatch.setattr(profile_collector.sqlite3, "connect", counting_connect)
-    return opened
 
 
 def _create_db(profile_dir: Path) -> sqlite3.Connection:
@@ -90,60 +78,38 @@ def _collect(home: Path) -> dict:
     return {p.name: p for p in profile_collector.collect_profiles(str(home)).profiles}
 
 
-def test_unchanged_data_is_reused_despite_unrelated_writes(
-    tmp_path: Path, settled_files, db_opens, monkeypatch
+def test_skills_are_not_walked_again_after_unrelated_writes(
+    tmp_path: Path, settled_files, monkeypatch
 ) -> None:
     _create_db(tmp_path).close()
     _add_skill(tmp_path, "one")
-    db_opens.clear()
     first = _collect(tmp_path)["default"]
+    assert (first.session_count, first.skill_count) == (1, 1)
 
-    # The collector's own open left no WAL behind; agents write logs all day.
     (tmp_path / "agent.log").write_text("line\n", encoding="utf-8")
     monkeypatch.setattr(profile_collector.os, "scandir", None)
 
     assert _collect(tmp_path)["default"] == first
-    assert (first.session_count, first.skill_count) == (1, 1)
-    assert len(db_opens) == 1
 
 
-def test_wal_commit_is_visible_while_the_writer_stays_open(
-    tmp_path: Path, settled_files
-) -> None:
+def test_wal_commit_is_visible_while_the_writer_stays_open(tmp_path: Path) -> None:
     writer = _create_db(tmp_path)
     try:
         for expected in (1, 2, 3):
             assert _collect(tmp_path)["default"].session_count == expected
-            time.sleep(0.02)  # past the file timestamp granularity
             _add_session(writer)
     finally:
         writer.close()
 
 
-def test_recently_written_database_is_read_again(tmp_path: Path, db_opens) -> None:
-    """A second write in the same timestamp tick must not be missed."""
-    _create_db(tmp_path).close()
-    db_opens.clear()
-
-    _collect(tmp_path)
-    _collect(tmp_path)
-
-    assert len(db_opens) == 2
-
-
-def test_failed_database_read_is_not_kept(
-    tmp_path: Path, settled_files, monkeypatch
+def test_skill_added_within_one_timestamp_tick_is_visible(
+    tmp_path: Path, monkeypatch
 ) -> None:
-    _create_db(tmp_path).close()
-
-    def locked(*args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(profile_collector.sqlite3, "connect", locked)
-        assert _collect(tmp_path)["default"].session_count == 0
-
-    assert _collect(tmp_path)["default"].session_count == 1
+    now = time.time_ns()
+    monkeypatch.setattr(profile_collector, "_change_time", lambda path: now)
+    for expected in (1, 2):
+        _add_skill(tmp_path, f"skill-{expected}")
+        assert _collect(tmp_path)["default"].skill_count == expected
 
 
 def test_skill_changes_are_visible(tmp_path: Path, settled_files) -> None:
@@ -220,30 +186,45 @@ def test_profile_edit_create_and_delete_are_visible(
     assert list(_collect(tmp_path)) == ["default"]
 
 
-def test_gateways_share_one_systemctl_call_until_the_status_expires(
-    tmp_path: Path, fake_systemctl, monkeypatch
+def test_gateways_share_one_systemctl_call_and_are_never_stale(
+    tmp_path: Path, monkeypatch
 ) -> None:
-    clock = [1000.0]
-    monkeypatch.setattr(profile_collector.time, "monotonic", lambda: clock[0])
     for name in ("alpha", "work"):
         (tmp_path / "profiles" / name).mkdir(parents=True)
+    calls = []
+    running = {"hermes-gateway-work"}
 
-    profiles = _collect(tmp_path)
-    assert {n: p.gateway_status for n, p in profiles.items()} == {
-        "default": "inactive",
-        "alpha": "inactive",
-        "work": "active",
-    }
-    units = ["hermes-gateway", "hermes-gateway-alpha", "hermes-gateway-work"]
-    assert fake_systemctl == [units]
+    def run(cmd, **kwargs):
+        calls.append(cmd[3:])
+        lines = ["active" if u in running else "inactive" for u in cmd[3:]]
+        return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), "")
 
-    clock[0] += profile_collector._STATUS_TTL - 1
-    _collect(tmp_path)
-    assert fake_systemctl == [units]
+    monkeypatch.setattr(profile_collector.subprocess, "run", run)
 
-    clock[0] += 1
-    _collect(tmp_path)
-    assert fake_systemctl == [units, units]
+    def statuses() -> list[str]:
+        return [p.gateway_status for p in _collect(tmp_path).values()]
+
+    assert statuses() == ["inactive", "inactive", "active"]
+    running.add("hermes-gateway-alpha")
+    assert statuses() == ["inactive", "active", "active"]
+    assert calls == [
+        ["hermes-gateway", "hermes-gateway-alpha", "hermes-gateway-work"]
+    ] * 2
+
+
+def test_unanswered_systemctl_reports_unknown(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "profiles" / "work").mkdir(parents=True)
+
+    def short_answer(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "active\n", "")
+
+    def missing(cmd, **kwargs):
+        raise FileNotFoundError
+
+    for run in (short_answer, missing):
+        monkeypatch.setattr(profile_collector.subprocess, "run", run)
+        profiles = _collect(tmp_path).values()
+        assert [p.gateway_status for p in profiles] == ["unknown", "unknown"]
 
 
 def test_glob_profile_name_cannot_shift_other_gateway_statuses(
@@ -291,3 +272,70 @@ def test_local_servers_are_checked_once_each_and_in_parallel(
     ]
     assert [profiles[n].server_status for n in "abc"] == ["stopped"] * 3
     assert profiles["default"].server_status == "n/a"
+
+
+@pytest.fixture
+def hung_server(tmp_path: Path, monkeypatch) -> SimpleNamespace:
+    """One profile whose local server just timed out, on a fake clock."""
+    (tmp_path / "config.yaml").write_text(
+        "model:\n  default: m\n  base_url: http://localhost:8001/v1\n",
+        encoding="utf-8",
+    )
+    server = SimpleNamespace(now=time.time(), answer=threading.Event(), checks=0)
+    server.answer.set()
+    server.healthy = False
+
+    def urlopen(url, timeout):
+        server.checks += 1
+        assert server.answer.wait(5)
+        if server.healthy:
+            return SimpleNamespace(status=200)
+        server.now += timeout
+        raise TimeoutError
+
+    monkeypatch.setattr(profile_collector, "urlopen", urlopen)
+    monkeypatch.setattr(profile_collector.time, "time", lambda: server.now)
+    assert _collect(tmp_path)["default"].server_status == "stopped"
+    return server
+
+
+def _join_background_checks() -> None:
+    for thread in threading.enumerate():
+        if getattr(thread, "_target", None) is profile_collector._check_server:
+            thread.join(5)
+
+
+def test_hung_server_is_rechecked_without_waiting(
+    tmp_path: Path, hung_server
+) -> None:
+    hung_server.now += 30
+    hung_server.answer.clear()  # a request that waited would fail the test
+    hung_server.healthy = True
+    assert _collect(tmp_path)["default"].server_status == "stopped"
+
+    hung_server.answer.set()
+    _join_background_checks()
+    assert _collect(tmp_path)["default"].server_status == "running"
+
+
+def test_old_timeout_is_not_reported_as_current(tmp_path: Path, hung_server) -> None:
+    hung_server.healthy = True
+    hung_server.now += profile_collector._TIMED_OUT_TTL
+    assert _collect(tmp_path)["default"].server_status == "running"
+
+
+def test_cache_endpoints_cover_reused_profile_data(
+    tmp_path: Path, hung_server
+) -> None:
+    _add_skill(tmp_path, "one")
+    hung_server.now += 60  # long enough after the change to keep the count
+    _collect(tmp_path)
+    keys = {entry["key"] for entry in cache_stats()["entries"]}
+    assert {
+        f"profile_skills:{tmp_path / 'skills'}",
+        "profile_server:http://localhost:8001",
+    } <= keys
+
+    assert cache_clear()["cleared"] >= 2
+    hung_server.healthy = True
+    assert _collect(tmp_path)["default"].server_status == "running"
