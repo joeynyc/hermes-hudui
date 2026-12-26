@@ -1,7 +1,7 @@
 """Shared `hermes --version` probe.
 
-The CLI can take seconds to start, so its answer is reused by every caller.
-Only successful answers are cached; a missing or failing CLI is always rechecked.
+The CLI can take seconds to start, so a successful answer is reused for as long
+as any other HUD cache entry. A missing or failing CLI is never cached.
 """
 
 from __future__ import annotations
@@ -11,96 +11,52 @@ import shutil
 import subprocess
 import threading
 import time
-from concurrent.futures import Future
 
-# (status, path, version)
-CliInfo = tuple[str, str, str]
-# (path, resolved path, mtime, size) of the launcher
-_Key = tuple[str, str, int, int]
+from .cache import DEFAULT_TTL
 
-# An editable or git install can be upgraded without touching the launcher, so
-# a cached answer is also rechecked once it is this old (seconds).
-VERSION_TTL = 300
-
-_NOT_FOUND: CliInfo = ("broken", "", "hermes CLI not found")
-
-_lock = threading.Lock()
-_cached: tuple[_Key, CliInfo, float] | None = None
-_inflight: tuple[_Key, Future[CliInfo]] | None = None
-_update_process: subprocess.Popen | None = None
+_lock = threading.Lock()  # held while probing, so there is one probe at a time
+# (launcher identity, (status, path, version), started, finished)
+_last: tuple[tuple, tuple[str, str, str], float, float] | None = None
+_cleared_at = 0.0
 
 
-def hermes_cli_info() -> CliInfo:
-    """Return the CLI's status, path and version, waiting for a probe if needed."""
-    found = _lookup()
-    return found.result() if isinstance(found, Future) else found
-
-
-def prefetch_hermes_cli_info() -> None:
-    """Start a probe if one is needed, without waiting for it."""
-    _lookup()
-
-
-def clear_hermes_cli_info() -> None:
-    """Forget the cached answer and disown any probe that is still running."""
-    with _lock:
-        _clear_locked()
-
-
-def clear_hermes_cli_info_after(process: subprocess.Popen) -> None:
-    """Forget answers obtained before ``process`` (a CLI update) has exited."""
-    global _update_process
-    with _lock:
-        _update_process = process
-
-
-def _clear_locked() -> None:
-    global _cached, _inflight
-    _cached = None
-    _inflight = None
-
-
-def _lookup() -> CliInfo | Future[CliInfo]:
-    """Return a cached answer, or the future of the one probe callers share."""
-    global _inflight, _update_process
+def hermes_cli_info() -> tuple[str, str, str]:
+    """Return the CLI's status, path and version."""
+    global _last
     path = shutil.which("hermes")
     if not path:
-        return _NOT_FOUND
+        return "broken", "", "hermes CLI not found"
     try:
         stat = os.stat(path)
     except OSError:
-        return _NOT_FOUND
-    key = (path, os.path.realpath(path), stat.st_mtime_ns, stat.st_size)
+        return "broken", "", "hermes CLI not found"
+    identity = (path, os.path.realpath(path), stat.st_mtime_ns, stat.st_size)
 
+    arrived = time.monotonic()
     with _lock:
-        if _update_process is not None and _update_process.poll() is not None:
-            _update_process = None
-            _clear_locked()
-
-        cached = _cached if _cached is not None and _cached[0] == key else None
-        if cached and time.monotonic() - cached[2] < VERSION_TTL:
-            return cached[1]
-
-        if _inflight is None or _inflight[0] != key:
-            future: Future[CliInfo] = Future()
-            threading.Thread(target=_probe, args=(key, future), daemon=True).start()
-            _inflight = (key, future)
-        # An expired answer is served once more while the probe replaces it.
-        return cached[1] if cached else _inflight[1]
-
-
-def _probe(key: _Key, future: Future[CliInfo]) -> None:
-    global _cached, _inflight
-    info = _run_version(key[0])
-    with _lock:
-        # Skip if the cache was cleared or the launcher changed meanwhile.
-        if _inflight is not None and _inflight[1] is future:
-            _inflight = None
-            _cached = (key, info, time.monotonic()) if info[0] == "ok" else None
-    future.set_result(info)
+        now = time.monotonic()
+        if _last is not None:
+            last_identity, info, started, finished = _last
+            fresh = info[0] == "ok" and now - started < DEFAULT_TTL
+            # Whoever waited for a probe shares its answer, even a failure.
+            if (
+                last_identity == identity
+                and started >= _cleared_at
+                and (fresh or finished >= arrived)
+            ):
+                return info
+        info = _run_version(path)
+        _last = (identity, info, now, time.monotonic())
+        return info
 
 
-def _run_version(path: str) -> CliInfo:
+def clear_hermes_cli_info() -> None:
+    """Ignore every answer from a probe that has already started."""
+    global _cleared_at
+    _cleared_at = time.monotonic()
+
+
+def _run_version(path: str) -> tuple[str, str, str]:
     try:
         result = subprocess.run(
             [path, "--version"],

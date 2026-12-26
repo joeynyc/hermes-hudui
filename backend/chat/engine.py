@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
-from backend.hermes_cli import hermes_cli_info, prefetch_hermes_cli_info
+from backend.hermes_cli import hermes_cli_info
 from .models import (
     ChatSession,
     ComposerState,
@@ -117,11 +117,20 @@ class ChatEngine:
         self._run_history: dict[str, list[dict[str, int | bool | str | None]]] = {}
         self._state_lock = threading.RLock()
         self._initialized = True
-        prefetch_hermes_cli_info()
+        self._hermes_path = shutil.which("hermes")
+        self._cli_available = False
+        # The CLI can be slow to start: check it without holding up the server.
+        self._cli_check = threading.Thread(target=self._check_cli, daemon=True)
+        self._cli_check.start()
+
+    def _check_cli(self) -> None:
+        """Check if hermes CLI is available."""
+        self._cli_available = hermes_cli_info()[0] == "ok"
 
     def is_available(self) -> bool:
-        """Check if chat is available, waiting for the CLI probe if needed."""
-        return hermes_cli_info()[0] == "ok"
+        """Check if chat is available, waiting for the startup check."""
+        self._cli_check.join()
+        return self._cli_available
 
     def _configured_model(self, profile: Optional[str] = None) -> str:
         """Return the configured Hermes model for the default or named profile."""
@@ -265,7 +274,7 @@ class ChatEngine:
             self._terminate_process(previous_process)
 
         # Build command: hermes chat -q "message" -Q (quiet mode)
-        cmd = [shutil.which("hermes") or "hermes", "chat", "-q", content, "-Q"]
+        cmd = [self._hermes_path, "chat", "-q", content, "-Q"]
         if session.profile:
             cmd.extend(["--profile", session.profile])
         if session.model:
