@@ -115,6 +115,7 @@ class ChatEngine:
         self._run_state: dict[str, dict[str, float | str | bool | None]] = {}
         self._run_history: dict[str, list[dict[str, int | bool | str | None]]] = {}
         self._state_lock = threading.RLock()
+        self._cleanup_lock = threading.Lock()
         self._initialized = True
         self._hermes_path = shutil.which("hermes")
         self._cli_available = self._check_cli()
@@ -624,11 +625,16 @@ class ChatEngine:
         )
 
     def cleanup_all(self) -> None:
-        """Clean up all sessions."""
-        with self._state_lock:
-            session_ids = list(self._sessions)
-        for session_id in session_ids:
-            self.end_session(session_id)
+        """Clean up all sessions, first waiting for a cleanup already under way."""
+        with self._cleanup_lock:
+            with self._state_lock:
+                session_ids = list(self._sessions)
+                # Not stop(): that would drop the error before the page reads it.
+                for streamer in self._streamers.values():
+                    streamer.emit_error("The HUD server was stopped")
+                self._streamers.clear()
+            for session_id in session_ids:
+                self.end_session(session_id)
 
 
 # Global engine instance
