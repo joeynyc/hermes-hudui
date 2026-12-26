@@ -11,7 +11,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from ..cache import FILE_ONLY_TTL, get_cached_or_compute
+from ..cache import get_cached_while_unchanged
 from .models import DailyStats, SessionInfo, SessionsState
 from .utils import default_hermes_dir, safe_get
 
@@ -313,14 +313,13 @@ def _do_collect_sessions(
     )
 
 
-def _cache_ttl(state: SessionsState) -> int:
-    """Retry soon when a part is missing: the read may have failed (busy database)."""
-    complete = (
+def _is_complete(state: SessionsState) -> bool:
+    """False if a part is missing, which may be due to a failed read."""
+    return bool(
         state.sessions
         and state.daily_stats
         and (state.tool_usage or not state.total_tool_calls)
     )
-    return FILE_ONLY_TTL if complete else 30
 
 
 def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
@@ -332,9 +331,10 @@ def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
     if not db_path.exists():
         return SessionsState()
 
-    return get_cached_or_compute(
+    return get_cached_while_unchanged(
         cache_key=f"sessions:{hermes_dir}",
         compute_fn=lambda: _do_collect_sessions(str(db_path)),
-        file_paths=[db_path],
-        ttl=_cache_ttl,
+        db_path=db_path,
+        ttl=30,
+        complete=_is_complete,
     )

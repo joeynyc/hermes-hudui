@@ -8,95 +8,27 @@ from types import SimpleNamespace
 import pytest
 
 from backend import cache
-from backend.cache import (
-    DEFAULT_TTL,
-    clear_cache,
-    clear_cache_prefixes,
-    get_cached_or_compute,
-)
+from backend.cache import clear_cache, get_cached_while_unchanged
 from backend.collectors import patterns, sessions
 from backend.collectors.patterns import collect_patterns
 from backend.collectors.sessions import collect_sessions
-from backend.collectors.skills import collect_skills
-
-HOUR_AGO = time.time() - 3600
 
 
 @pytest.fixture(autouse=True)
-def _empty_cache():
+def clock(monkeypatch):
+    """Empty cache whose clock is an hour ahead, so new files count as old."""
     clear_cache()
-    yield
+    offset = SimpleNamespace(seconds=3600)
+    monkeypatch.setattr(
+        cache, "time", SimpleNamespace(time=lambda: time.time() + offset.seconds)
+    )
+    yield offset
     clear_cache()
 
 
 @pytest.fixture
-def clock(monkeypatch):
-    """Cache clock that tests can move forward."""
-    offset = SimpleNamespace(seconds=0)
-    monkeypatch.setattr(
-        cache, "time", SimpleNamespace(time=lambda: time.time() + offset.seconds)
-    )
-    return offset
-
-
-class WatchedLock:
-    """Key lock that tells when a caller is about to block on it."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.waiting = threading.Semaphore(0)
-
-    def acquire(self, blocking=True):
-        if blocking:
-            self.waiting.release()
-        return self._lock.acquire(blocking)
-
-    def release(self):
-        self._lock.release()
-
-
-def _run_waiters(monkeypatch, compute, waiters, while_computing=lambda: None, **kwargs):
-    """Block one compute, queue ``waiters`` requests behind it, then let it go."""
-    lock = WatchedLock()
-    monkeypatch.setitem(cache._key_locks, "shared:key", lock)
-    started, release = threading.Event(), threading.Event()
-
-    def blocking_compute():
-        result = compute()
-        if not started.is_set():
-            started.set()
-            assert release.wait(10)
-        return result
-
-    def request():
-        return get_cached_or_compute("shared:key", blocking_compute, **kwargs)
-
-    with ThreadPoolExecutor(waiters + 1) as pool:
-        try:
-            leader = pool.submit(request)
-            assert started.wait(10)
-            while_computing()
-            others = [pool.submit(request) for _ in range(waiters)]
-            for _ in range(waiters):
-                assert lock.waiting.acquire(timeout=10)
-        finally:
-            release.set()
-        return leader, others
-
-
-def _counter():
-    calls = []
-
-    def compute():
-        calls.append(None)
-        return len(calls)
-
-    return calls, compute
-
-
-def _make_db(hermes_dir):
-    """WAL database with one session, last written an hour ago."""
-    path = hermes_dir / "state.db"
+def db(tmp_path):
+    path = tmp_path / "state.db"
     conn = sqlite3.connect(path)
     conn.executescript(
         """
@@ -116,15 +48,14 @@ def _make_db(hermes_dir):
     )
     _add_session(conn, "first")
     conn.close()
-    os.utime(path, (HOUR_AGO, HOUR_AGO))
     return path
 
 
-def _add_session(conn, session_id):
+def _add_session(conn, session_id, started_at=1700000000):
     conn.execute(
         "INSERT INTO sessions(id, source, started_at, message_count, tool_call_count,"
-        " input_tokens, output_tokens) VALUES (?, 'cli', 1700000000, 1, 0, 1, 1)",
-        (session_id,),
+        " input_tokens, output_tokens) VALUES (?, 'cli', ?, 1, 0, 1, 1)",
+        (session_id, started_at),
     )
     conn.execute(
         "INSERT INTO messages(session_id, role, content, timestamp)"
@@ -134,213 +65,155 @@ def _add_session(conn, session_id):
     conn.commit()
 
 
-@pytest.mark.parametrize(
-    "collect, count",
-    [
-        (collect_sessions, lambda state: len(state.sessions)),
-        (collect_patterns, lambda state: state.total_user_messages),
-    ],
-)
-def test_commit_that_only_reached_the_wal_is_visible(tmp_path, collect, count) -> None:
-    path = _make_db(tmp_path)
-    writer = sqlite3.connect(path)
-    try:
-        assert count(collect(str(tmp_path))) == 1
-        before = path.stat().st_mtime_ns
-        _add_session(writer, "second")
-        assert path.stat().st_mtime_ns == before
-        assert count(collect(str(tmp_path))) == 2
-    finally:
-        writer.close()
+@pytest.fixture(params=["sessions", "patterns"])
+def panel(request, db, monkeypatch):
+    """One cached collector: how to ask it, its TTL and the computes it made."""
+    module, collect, ttl = {
+        "sessions": (sessions, collect_sessions, 30),
+        "patterns": (patterns, collect_patterns, 60),
+    }[request.param]
+    name = f"_do_collect_{request.param}"
+    compute, computes = getattr(module, name), []
+    monkeypatch.setattr(module, name, lambda p: computes.append(p) or compute(p))
+
+    def count():
+        state = collect(str(db.parent))
+        return len(state.sessions) if module is sessions else state.total_user_messages
+
+    return SimpleNamespace(count=count, ttl=ttl, computes=computes)
 
 
 @pytest.mark.parametrize("wal", ["absent", "empty", "in use"])
-@pytest.mark.parametrize(
-    "module, name, collect",
-    [
-        (sessions, "_do_collect_sessions", collect_sessions),
-        (patterns, "_do_collect_patterns", collect_patterns),
-    ],
-)
-def test_idle_database_is_read_once(
-    tmp_path, monkeypatch, clock, module, name, collect, wal
-) -> None:
-    path = _make_db(tmp_path)
-    wal_path = tmp_path / "state.db-wal"
-    writer = None
-    if wal == "empty":
-        wal_path.touch()
-    elif wal == "in use":
-        writer = sqlite3.connect(path)
+def test_unchanged_database_is_read_once_in_ten_minutes(db, panel, clock, wal) -> None:
+    writer = sqlite3.connect(db)
+    if wal == "in use":
         _add_session(writer, "second")
-        os.utime(wal_path, (HOUR_AGO, HOUR_AGO))
+    else:
+        writer.close()
+    if wal == "empty":
+        (db.parent / "state.db-wal").touch()
 
-    reads = []
-    original = getattr(module, name)
-    monkeypatch.setattr(module, name, lambda p: reads.append(p) or original(p))
-    try:
-        for _ in range(5):
-            collect(str(tmp_path))
-            # Another part of the HUD opens the database in between.
-            other = sqlite3.connect(path)
-            other.execute("SELECT COUNT(*) FROM sessions").fetchone()
-            other.close()
-            clock.seconds += 60
-    finally:
-        if writer:
-            writer.close()
-    assert len(reads) == 1
+    for _ in range(9):
+        panel.count()
+        # Another part of the HUD opens the database in between.
+        other = sqlite3.connect(db)
+        other.execute("SELECT COUNT(*) FROM sessions").fetchone()
+        other.close()
+        clock.seconds += 61
+    assert len(panel.computes) == 1
+    clock.seconds += 61
+    panel.count()
+    assert len(panel.computes) == 2
+    writer.close()
 
 
-def test_failed_database_read_is_retried_soon(tmp_path, monkeypatch, clock) -> None:
-    _make_db(tmp_path)
+def test_commit_in_the_wal_shows_after_the_ttl_and_not_at_more_cost(
+    db, panel, clock
+) -> None:
+    writer = sqlite3.connect(db)
+    assert panel.count() == 1
+    before = db.stat().st_mtime_ns
+    for i in range(5):
+        _add_session(writer, f"more {i}")
+        panel.count()
+    assert db.stat().st_mtime_ns == before
+    assert len(panel.computes) == 1
 
+    clock.seconds += panel.ttl + 1
+    assert panel.count() == 6
+    writer.close()
+
+
+def test_change_with_mtime_set_back_shows_after_the_ttl(db, panel, clock) -> None:
+    before = db.stat()
+    assert panel.count() == 1
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM sessions")
+    conn.execute("DELETE FROM messages")
+    conn.commit()
+    conn.close()
+    os.utime(db, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert db.stat().st_size == before.st_size
+
+    clock.seconds += panel.ttl + 1
+    assert panel.count() == 0
+
+
+def test_result_read_just_after_a_write_expires_after_the_ttl(panel, clock) -> None:
+    clock.seconds = 1
+    panel.count()
+    clock.seconds += panel.ttl + 1
+    panel.count()
+    assert len(panel.computes) == 2
+
+
+def test_failed_read_is_retried_after_the_ttl(panel, monkeypatch, clock) -> None:
     def busy(*_args, **_kwargs):
         raise sqlite3.OperationalError("database is locked")
 
     with monkeypatch.context() as broken:
         broken.setattr(sqlite3, "connect", busy)
-        assert collect_sessions(str(tmp_path)).sessions == []
-        assert collect_patterns(str(tmp_path)).total_user_messages == 0
-
-    clock.seconds = 60
-    assert len(collect_sessions(str(tmp_path)).sessions) == 1
-    assert collect_patterns(str(tmp_path)).total_user_messages == 1
+        assert panel.count() == 0
+    clock.seconds += panel.ttl + 1
+    assert panel.count() == 1
 
 
-def test_result_read_while_file_was_changing_is_read_again(tmp_path, clock) -> None:
-    """Covers a write that leaves mtime and size as they were."""
-    path = tmp_path / "data"
-    path.write_text("old")
-    stamp = path.stat().st_mtime_ns
+def test_missing_start_time_does_not_freeze_last_seen(db, clock) -> None:
+    conn = sqlite3.connect(db)
+    _add_session(conn, "second", started_at=None)
+    conn.close()
 
-    def read():
-        return get_cached_or_compute("k:1", path.read_text, file_paths=[path], ttl=3600)
+    def last_seen():
+        return collect_patterns(str(db.parent)).repeated_prompts[0].last_seen
 
-    assert read() == "old"
-    path.write_text("new")
-    os.utime(path, ns=(stamp, stamp))
-    clock.seconds = 5
-    assert read() == "new"
+    first = last_seen()
+    clock.seconds += 61
+    assert last_seen() > first
 
 
-def test_parallel_requests_share_one_compute(monkeypatch) -> None:
-    calls, compute = _counter()
-    leader, others = _run_waiters(monkeypatch, compute, 7)
-    assert {f.result() for f in (leader, *others)} == {1}
-    assert len(calls) == 1
+def _request(path, compute):
+    return get_cached_while_unchanged("k:1", compute, path, 30, lambda _: True)
 
 
-def test_waiters_get_data_from_after_their_request(tmp_path, monkeypatch) -> None:
-    path = tmp_path / "data"
-    path.write_text("old")
-    reads = []
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")])
+def test_parallel_requests_share_one_compute(tmp_path, monkeypatch, error) -> None:
+    computes, joined, release = [], threading.Semaphore(0), threading.Event()
 
-    def read():
-        reads.append(None)
-        return path.read_text()
+    class WatchedFuture(cache.Future):
+        def result(self, timeout=None):
+            joined.release()
+            return super().result(timeout)
 
-    leader, others = _run_waiters(
-        monkeypatch,
-        read,
-        7,
-        while_computing=lambda: path.write_text("newer"),
-        file_paths=[path],
-    )
-    assert leader.result() == "old"
-    assert {f.result() for f in others} == {"newer"}
-    assert len(reads) == 2
-
-
-def test_compute_slower_than_ttl_does_not_run_once_per_waiter(monkeypatch) -> None:
-    calls, compute = _counter()
-    _, others = _run_waiters(monkeypatch, compute, 7, ttl=0)
-    assert {f.result() for f in others} == {2}
-    assert len(calls) == 2
-
-
-def test_failed_compute_releases_waiters(monkeypatch) -> None:
-    calls = []
-
-    def fail_first():
-        calls.append(None)
-        if len(calls) == 1:
-            started_failing.set()
-            assert release.wait(10)
-            raise RuntimeError("boom")
-        return "ok"
-
-    started_failing, release = threading.Event(), threading.Event()
-    lock = WatchedLock()
-    monkeypatch.setitem(cache._key_locks, "shared:key", lock)
-
-    def request():
-        return get_cached_or_compute("shared:key", fail_first)
-
-    with ThreadPoolExecutor(2) as pool:
-        leader = pool.submit(request)
-        assert started_failing.wait(10)
-        waiter = pool.submit(request)
-        try:
-            assert lock.waiting.acquire(timeout=10)
-        finally:
-            release.set()
-        with pytest.raises(RuntimeError):
-            leader.result(timeout=10)
-        assert waiter.result(timeout=10) == "ok"
-
-
-def test_other_keys_are_not_blocked_by_a_running_compute() -> None:
-    with ThreadPoolExecutor(1) as pool:
-
-        def outer():
-            inner = pool.submit(get_cached_or_compute, "b:1", lambda: "b")
-            return inner.result(timeout=10)
-
-        assert get_cached_or_compute("a:1", outer) == "b"
-
-
-@pytest.mark.parametrize(
-    "clear, computes",
-    [
-        (clear_cache, 2),
-        (lambda: clear_cache_prefixes({"a"}), 2),
-        (lambda: clear_cache_prefixes({"b"}), 1),
-    ],
-)
-def test_clear_during_compute_drops_that_result(clear, computes) -> None:
-    calls, count = _counter()
+    monkeypatch.setattr(cache, "Future", WatchedFuture)
 
     def compute():
-        if not calls:
-            clear()
-        return count()
+        computes.append(None)
+        assert release.wait(10)
+        if error:
+            raise error
+        return "data"
 
-    get_cached_or_compute("a:1", compute, ttl=DEFAULT_TTL)
-    assert get_cached_or_compute("a:1", compute, ttl=DEFAULT_TTL) == computes
+    with ThreadPoolExecutor(8) as pool:
+        requests = [pool.submit(_request, tmp_path / "db", compute) for _ in range(8)]
+        try:
+            for _ in range(7):
+                assert joined.acquire(timeout=10)
+        finally:
+            release.set()
+    assert [r.exception() for r in requests] == [error] * 8
+    assert len(computes) == 1
+    assert cache._running == {}
 
 
-def test_skills_moved_in_or_out_with_old_mtimes_are_noticed(tmp_path) -> None:
-    def add(directory, mtime):
-        directory.mkdir(parents=True)
-        skill = directory / "SKILL.md"
-        skill.write_text("---\ndescription: test\n---\n")
-        os.utime(skill, (mtime, mtime))
+def test_request_after_a_change_does_not_join_the_older_compute(tmp_path) -> None:
+    path = tmp_path / "db"
+    path.write_text("old")
 
-    def names():
-        return {s.name for s in collect_skills(str(tmp_path)).skills}
+    def compute_during_change():
+        path.write_text("newer")
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(_request, path, path.read_text).result(10) == "newer"
+        return "old"
 
-    category = tmp_path / "skills" / "tools"
-    add(category / "current", HOUR_AGO)
-    add(tmp_path / "elsewhere", HOUR_AGO - 86400)
-    root_mtime = (tmp_path / "skills").stat().st_mtime_ns
-    assert names() == {"current"}
-
-    (tmp_path / "elsewhere").rename(category / "older")
-    assert names() == {"current", "older"}
-    (category / "older").rename(category / "renamed")
-    assert names() == {"current", "renamed"}
-    (category / "renamed").rename(tmp_path / "elsewhere")
-    assert names() == {"current"}
-    # All of this happened below the root, whose own mtime says nothing.
-    assert (tmp_path / "skills").stat().st_mtime_ns == root_mtime
+    assert _request(path, compute_during_change) == "old"
+    assert _request(path, path.read_text) == "newer"

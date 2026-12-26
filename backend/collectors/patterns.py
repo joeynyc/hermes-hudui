@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from ..cache import FILE_ONLY_TTL, get_cached_or_compute
+from ..cache import get_cached_while_unchanged
 from .models import (
     HourlyActivity,
     PatternsState,
@@ -293,11 +293,19 @@ def collect_patterns(hermes_dir: str | None = None) -> PatternsState:
     if not db_path.exists():
         return PatternsState()
 
-    return get_cached_or_compute(
+    requested = datetime.now()
+
+    def is_complete(state: PatternsState) -> bool:
+        # Hours are only missing after a failed read. "Last seen" is the time of
+        # the compute for sessions without a start time, so it must not get old.
+        return bool(state.hourly_activity) and all(
+            prompt.last_seen < requested for prompt in state.repeated_prompts
+        )
+
+    return get_cached_while_unchanged(
         cache_key=f"patterns:{hermes_dir}",
         compute_fn=lambda: _do_collect_patterns(str(db_path)),
-        file_paths=[db_path],
-        # A failed read returns an empty state (hours are always filled in
-        # otherwise); retry that soon, the file may never change again.
-        ttl=lambda state: FILE_ONLY_TTL if state.hourly_activity else 60,
+        db_path=db_path,
+        ttl=60,
+        complete=is_complete,
     )
