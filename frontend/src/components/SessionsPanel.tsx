@@ -1,10 +1,12 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, type ComponentProps, type ComponentType } from 'react'
 import { useApi } from '../hooks/useApi'
 import Panel, { Sparkline } from './Panel'
 import type MessageBubbleComponent from './chat/MessageBubble'
 import { useTranslation } from '../i18n'
 
 const SESSION_ROWS = 15
+
+type MessageRenderer = ComponentType<ComponentProps<typeof MessageBubbleComponent>>
 
 function sourceColor(source: string) {
   return source === 'telegram' ? 'var(--hud-accent)' : 'var(--hud-primary)'
@@ -15,7 +17,7 @@ const hoverOff = (e: React.MouseEvent<HTMLButtonElement>) => { e.currentTarget.s
 
 // ── Transcript viewer ──────────────────────────────────────────────────────────
 
-const PlainMessage: typeof MessageBubbleComponent = ({ role, content }) => (
+const PlainMessage: MessageRenderer = ({ role, content }) => (
   <div className={`mb-3 text-[14px] whitespace-pre-wrap ${role === 'user' ? 'text-right' : ''}`}>{content}</div>
 )
 
@@ -25,7 +27,7 @@ const PlainMessage: typeof MessageBubbleComponent = ({ role, content }) => (
  * State rather than React.lazy: Suspense keeps a fallback up for 300 ms.
  */
 function useMessageBubble() {
-  const [component, setComponent] = useState<typeof MessageBubbleComponent | null>(null)
+  const [component, setComponent] = useState<MessageRenderer | null>(null)
   useEffect(() => {
     import('./chat/MessageBubble').then(
       m => setComponent(() => m.default),
