@@ -1,8 +1,12 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect, type ComponentProps, type ComponentType } from 'react'
 import { useApi } from '../hooks/useApi'
 import Panel, { Sparkline } from './Panel'
-import MessageBubble from './chat/MessageBubble'
+import type MessageBubbleComponent from './chat/MessageBubble'
 import { useTranslation } from '../i18n'
+
+const SESSION_ROWS = 15
+
+type MessageRenderer = ComponentType<ComponentProps<typeof MessageBubbleComponent>>
 
 function sourceColor(source: string) {
   return source === 'telegram' ? 'var(--hud-accent)' : 'var(--hud-primary)'
@@ -13,9 +17,31 @@ const hoverOff = (e: React.MouseEvent<HTMLButtonElement>) => { e.currentTarget.s
 
 // ── Transcript viewer ──────────────────────────────────────────────────────────
 
+const PlainMessage: MessageRenderer = ({ role, content }) => (
+  <div className={`mb-3 text-[14px] whitespace-pre-wrap ${role === 'user' ? 'text-right' : ''}`}>{content}</div>
+)
+
+/**
+ * The markdown renderer is a large chunk, so it downloads with the transcript
+ * instead of with the tab. Null until then; unformatted text if it fails.
+ * State rather than React.lazy: Suspense keeps a fallback up for 300 ms.
+ */
+function useMessageBubble() {
+  const [component, setComponent] = useState<MessageRenderer | null>(null)
+  useEffect(() => {
+    import('./chat/MessageBubble').then(
+      m => setComponent(() => m.default),
+      () => setComponent(() => PlainMessage),
+    )
+  }, [])
+  return component
+}
+
 function TranscriptViewer({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const { t } = useTranslation()
-  const { data, isLoading } = useApi(`/sessions/${sessionId}/messages`, 0)
+  const { data, isLoading: isFetching } = useApi(`/sessions/${sessionId}/messages`, 0)
+  const MessageBubble = useMessageBubble()
+  const isLoading = isFetching || !MessageBubble
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.7)' }}>
@@ -135,7 +161,7 @@ function SearchResults({ query, onSelect }: { query: string; onSelect: (id: stri
 
 export default function SessionsPanel() {
   const { t } = useTranslation()
-  const { data, isLoading } = useApi('/sessions', 30000)
+  const { data } = useApi(`/sessions?limit=${SESSION_ROWS}`, 30000)
   const [activeTranscript, setActiveTranscript] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [submittedQuery, setSubmittedQuery] = useState('')
@@ -150,7 +176,8 @@ export default function SessionsPanel() {
     setSubmittedQuery('')
   }, [])
 
-  if (isLoading && !data) {
+  // No data yet: first load, or it failed and SWR is about to retry
+  if (!data) {
     return <Panel title={t('sessions.title')} className="col-span-full"><div className="glow text-[13px] animate-pulse">{t('sessions.loading')}</div></Panel>
   }
 
@@ -244,7 +271,7 @@ export default function SessionsPanel() {
           <SearchResults query={submittedQuery} onSelect={id => { setActiveTranscript(id); handleClearSearch() }} />
         ) : (
           <div className="space-y-0.5 text-[13px]">
-            {sessions.slice(0, 15).map((s: any) => (
+            {sessions.map((s: any) => (
               <button
                 key={s.id}
                 onClick={() => setActiveTranscript(s.id)}
