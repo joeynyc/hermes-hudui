@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -152,6 +153,70 @@ def _session_from_row(row: sqlite3.Row) -> SessionInfo:
     )
 
 
+def iter_recent_sessions(
+    conn: sqlite3.Connection, limit: int = SESSION_LIST_LIMIT
+) -> Iterator[SessionInfo]:
+    """Yield user-facing sessions newest first, reading rows only as consumed.
+
+    Compressed sessions are replaced by their live continuation and unparseable
+    rows are skipped; both still count toward ``limit``.
+    """
+    columns = _table_columns(conn.cursor(), "sessions")
+    select = """
+        SELECT id, source, title, started_at, ended_at,
+               message_count, tool_call_count,
+               input_tokens, output_tokens,
+               cache_read_tokens, cache_write_tokens,
+               reasoning_tokens, estimated_cost_usd, model_config,
+               {model},
+               {parent_session_id},
+               {end_reason},
+               {profile_name},
+               {hidden},
+               {pinned},
+               {last_activity_at},
+               {last_activity_description},
+               {handoff_state},
+               {handoff_platform},
+               {billing_provider},
+               {git_branch}
+        FROM sessions
+    """.format(
+        model=_optional_column(columns, "model"),
+        parent_session_id=_optional_column(columns, "parent_session_id"),
+        end_reason=_optional_column(columns, "end_reason"),
+        profile_name=_optional_column(columns, "profile_name"),
+        hidden=_optional_column(columns, "hidden", "0"),
+        pinned=_optional_column(columns, "pinned", "0"),
+        last_activity_at=_optional_column(columns, "last_activity_at"),
+        last_activity_description=_optional_column(
+            columns, "last_activity_description"
+        ),
+        handoff_state=_optional_column(columns, "handoff_state"),
+        handoff_platform=_optional_column(columns, "handoff_platform"),
+        billing_provider=_optional_column(columns, "billing_provider"),
+        git_branch=_optional_column(columns, "git_branch"),
+    )
+    rows = conn.execute(
+        f"{select} WHERE {_human_session_where(columns)}"
+        " ORDER BY started_at DESC LIMIT ?",
+        (limit,),
+    )
+    for row in rows:
+        try:
+            if safe_get(row, "end_reason") == "compression":
+                tip_id = _compression_tip(conn, safe_get(row, "id", ""))
+                if tip_id != safe_get(row, "id", ""):
+                    tip = conn.execute(f"{select} WHERE id = ?", (tip_id,)).fetchone()
+                    if tip:
+                        row = tip
+            session = _session_from_row(row)
+        except Exception:
+            logger.warning("Skipping unparseable session row", exc_info=True)
+            continue
+        yield session
+
+
 def _do_collect_sessions(
     db_path: str, session_limit: int = SESSION_LIST_LIMIT
 ) -> SessionsState:
@@ -169,109 +234,7 @@ def _do_collect_sessions(
         columns = _table_columns(cursor, "sessions")
         human_session_where = _human_session_where(columns)
 
-        cursor.execute(
-            """
-            SELECT id, source, title, started_at, ended_at,
-                   message_count, tool_call_count,
-                   input_tokens, output_tokens,
-                   cache_read_tokens, cache_write_tokens,
-                   reasoning_tokens, estimated_cost_usd, model_config,
-                   {model},
-                   {parent_session_id},
-                   {end_reason},
-                   {profile_name},
-                   {hidden},
-                   {pinned},
-                   {last_activity_at},
-                   {last_activity_description},
-                   {handoff_state},
-                   {handoff_platform},
-                   {billing_provider},
-                   {git_branch}
-            FROM sessions
-            WHERE {human_session_where}
-            ORDER BY started_at DESC
-            LIMIT ?
-        """.format(
-                model=_optional_column(columns, "model"),
-                parent_session_id=_optional_column(columns, "parent_session_id"),
-                end_reason=_optional_column(columns, "end_reason"),
-                profile_name=_optional_column(columns, "profile_name"),
-                hidden=_optional_column(columns, "hidden", "0"),
-                pinned=_optional_column(columns, "pinned", "0"),
-                last_activity_at=_optional_column(columns, "last_activity_at"),
-                last_activity_description=_optional_column(
-                    columns, "last_activity_description"
-                ),
-                handoff_state=_optional_column(columns, "handoff_state"),
-                handoff_platform=_optional_column(columns, "handoff_platform"),
-                billing_provider=_optional_column(columns, "billing_provider"),
-                git_branch=_optional_column(columns, "git_branch"),
-                human_session_where=human_session_where,
-            ),
-            (session_limit,),
-        )
-
-        for row in cursor.fetchall():
-            try:
-                if safe_get(row, "end_reason") == "compression":
-                    tip_id = _compression_tip(conn, safe_get(row, "id", ""))
-                    if tip_id != safe_get(row, "id", ""):
-                        tip = conn.execute(
-                            """
-                            SELECT id, source, title, started_at, ended_at,
-                                   message_count, tool_call_count,
-                                   input_tokens, output_tokens,
-                                   cache_read_tokens, cache_write_tokens,
-                                   reasoning_tokens, estimated_cost_usd,
-                                   model_config,
-                                   {model},
-                                   {parent_session_id},
-                                   {end_reason},
-                                   {profile_name},
-                                   {hidden},
-                                   {pinned},
-                                   {last_activity_at},
-                                   {last_activity_description},
-                                   {handoff_state},
-                                   {handoff_platform},
-                                   {billing_provider},
-                                   {git_branch}
-                            FROM sessions
-                            WHERE id = ?
-                            """.format(
-                                model=_optional_column(columns, "model"),
-                                parent_session_id=_optional_column(
-                                    columns, "parent_session_id"
-                                ),
-                                end_reason=_optional_column(columns, "end_reason"),
-                                profile_name=_optional_column(columns, "profile_name"),
-                                hidden=_optional_column(columns, "hidden", "0"),
-                                pinned=_optional_column(columns, "pinned", "0"),
-                                last_activity_at=_optional_column(
-                                    columns, "last_activity_at"
-                                ),
-                                last_activity_description=_optional_column(
-                                    columns, "last_activity_description"
-                                ),
-                                handoff_state=_optional_column(columns, "handoff_state"),
-                                handoff_platform=_optional_column(
-                                    columns, "handoff_platform"
-                                ),
-                                billing_provider=_optional_column(
-                                    columns, "billing_provider"
-                                ),
-                                git_branch=_optional_column(columns, "git_branch"),
-                            ),
-                            (tip_id,),
-                        ).fetchone()
-                        if tip:
-                            row = tip
-
-                sessions.append(_session_from_row(row))
-            except Exception:
-                logger.warning("Skipping unparseable session row", exc_info=True)
-                continue
+        sessions.extend(iter_recent_sessions(conn, session_limit))
 
         cursor.execute(
             """
