@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.api import sessions
 from backend.api.sessions import search_sessions
 
 
@@ -112,3 +113,39 @@ def test_plain_word_still_matches_message_content(state_db) -> None:
     _add_session(state_db, "s2", "Untitled", "lunch plans")
 
     assert _ids(search_sessions("gateway")) == {"s1"}
+
+
+@pytest.fixture
+def common_word_db(state_db, monkeypatch) -> sqlite3.Connection:
+    """More hits for "deploy" than the search inspects first, indexed like Hermes."""
+    monkeypatch.setattr(sessions, "_RECENT_HITS", 40)
+    state_db.execute("CREATE INDEX idx_messages_session ON messages(session_id, timestamp)")
+    for i in range(60):
+        _add_session(state_db, f"s{i:02}", "Untitled", "deploy")
+    state_db.execute("UPDATE messages SET timestamp = id")
+    state_db.commit()
+    return state_db
+
+
+def test_common_word_lists_newest_messages_first(common_word_db) -> None:
+    # s35 to s59 are the newest 25; the response is capped there.
+    expected = [f"s{i:02}" for i in range(59, 34, -1)]
+
+    assert [r["session_id"] for r in search_sessions("deploy")] == expected
+
+
+def test_common_word_finds_early_message_with_newer_timestamp(common_word_db) -> None:
+    common_word_db.execute("UPDATE messages SET timestamp = 1000 WHERE session_id = 's05'")
+    common_word_db.commit()
+
+    assert [r["session_id"] for r in search_sessions("deploy")][:2] == ["s05", "s59"]
+
+
+def test_common_word_looks_past_hits_in_hidden_sessions(common_word_db) -> None:
+    common_word_db.execute("UPDATE sessions SET source = 'tool' WHERE id >= 's30'")
+    common_word_db.execute("UPDATE sessions SET parent_session_id = 's00' WHERE id BETWEEN 's10' AND 's29'")
+    common_word_db.commit()
+
+    assert [r["session_id"] for r in search_sessions("deploy")] == [
+        f"s{i:02}" for i in range(9, -1, -1)
+    ]
