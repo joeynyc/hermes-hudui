@@ -18,8 +18,10 @@ const section = texts => ({
   entries: texts.map(text => ({ text, category: 'note', char_count: text.length })),
   entry_count: texts.length, total_chars: 10, max_chars: 2200, count_by_category: {},
 })
+const dashboard = { state: { config: { model: 'synthetic' } } }
 const bodies = {
-  '/api/dashboard': { state: { config: { model: 'synthetic' } } },
+  '/api/dashboard': dashboard,
+  '/api/dashboard/overview': dashboard,
   '/api/actions/gateway-restart/status': { lines: [], exit_code: null },
   '/api/actions/hermes-update/status': { lines: [], exit_code: null },
   '/api/providers': { providers: [], warnings: [] },
