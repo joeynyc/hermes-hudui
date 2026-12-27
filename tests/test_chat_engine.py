@@ -737,31 +737,50 @@ def test_card_of_a_stopped_turn_does_not_come_again(monkeypatch, tmp_path):
     chat.run(scenario)
 
 
-def test_only_the_shown_call_is_left_out_with_its_reasoning(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "saved, shown, thoughts, commands",
+    [
+        (
+            [["0:unseen"], ["0:shown"], ["0:new"]],
+            "0:shown",
+            ["t0", "t2"],
+            ["unseen", "new"],
+        ),
+        ([["1:x"], ["2:y"]], "1:x changed by a plugin", ["t1"], ["y"]),
+        ([["0:x"], ["0:y"]], "0:x changed by a plugin", ["t0", "t1"], ["x", "y"]),
+        ([["1:x", "2:y"]], "1:x", ["t0"], ["y"]),
+    ],
+    ids=["reused id", "changed arguments", "in doubt", "one of two at once"],
+)
+def test_only_the_shown_call_is_left_out(
+    monkeypatch, tmp_path, saved, shown, thoughts, commands
+):
     import backend.chat.engine as engine_module
 
-    def call(command):  # every call has the same id, as with some providers
+    def function(call):
+        call_id, command = call.split(":")
         arguments = json.dumps({"command": command})
-        return json.dumps([{"id": "call_0", "function": {"name": "f", "arguments": arguments}}])
+        return {"id": call_id, "function": {"name": "f", "arguments": arguments}}
 
     _seed_state_db(
         tmp_path / "state.db",
         [
-            ("s", call("unseen"), "first", 1),
-            ("s", call("shown"), "second", 2),
-            ("s", call("new"), "third", 3),
+            ("s", json.dumps([function(call) for call in calls]), f"t{i}", i)
+            for i, calls in enumerate(saved)
         ],
     )
     monkeypatch.setattr(engine_module, "default_hermes_dir", lambda *_: str(tmp_path))
     streamer = ChatStreamer()
-    shown = ("call_0", "f", {"command": "shown"})
-    engine_module._emit_tool_events(streamer, "s", earlier_tools=(shown,))
+    call_id, command = shown.split(":")
+    engine_module._emit_tool_events(
+        streamer, "s", earlier_tools=((call_id, "f", {"command": command}),)
+    )
     streamer.emit_done()
     events = list(streamer.iter_events())
-    assert [e.data["delta"] for e in events if e.type == "reasoning-delta"] == ["first", "third"]
+    assert [e.data["delta"] for e in events if e.type == "reasoning-delta"] == thoughts
     assert [
         e.data["input"]["command"] for e in events if e.type == "tool-input-available"
-    ] == ["unseen", "new"]
+    ] == commands
 
 
 def test_recreated_state_db_does_not_hide_tool_calls(monkeypatch, tmp_path):

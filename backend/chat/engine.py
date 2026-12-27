@@ -36,6 +36,30 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 _WARNING_RE = re.compile(r"^⚠")
 
 
+def _already_shown(
+    row_calls: list[list[tuple[str, str, dict]]],
+    earlier_tools: tuple[tuple[str, str, dict], ...],
+) -> set[tuple[int, int]]:
+    """Return where in ``row_calls`` the calls are that the page already got.
+
+    Some providers use the same ids again in every turn, so the whole call has to
+    match. A plugin can change the arguments that a live card shows, so an id that
+    occurs once will do as well. If in doubt the call counts as not shown.
+    """
+    found: set[tuple[int, int]] = set()
+    for shown in earlier_tools:
+        same_id = [
+            (r, c)
+            for r, calls in enumerate(row_calls)
+            for c, call in enumerate(calls)
+            if call[0] == shown[0] and (r, c) not in found
+        ]
+        same = [(r, c) for r, c in same_id if row_calls[r][c] == shown]
+        if same or len(same_id) == 1:
+            found.add((same or same_id)[0])
+    return found
+
+
 def _emit_tool_events(
     streamer: "ChatStreamer",
     hermes_session_id: str,
@@ -52,10 +76,8 @@ def _emit_tool_events(
 
     Rows that ``live`` has already shown and calls whose id is in ``shown_tools``
     are left out. So are ``earlier_tools``, the calls of a stopped turn that the
-    page has, with the reasoning that led to them. Some providers use the same ids
-    again in every turn, so each of those hides one call only, and only the same.
+    page has, with the reasoning that led only to them.
     """
-    earlier = list(earlier_tools)
     row_id, timestamp = delivered_row or (None, None)
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
@@ -87,25 +109,23 @@ def _emit_tool_events(
     # tool calls), not just the first — multi-step agents write reasoning per
     # message. The set guards against a row's reasoning appearing more than once.
     emitted_reasoning: set[str] = live.sent_reasoning if live else set()
+    if live:
+        rows = [row for row in rows if row_key(row) not in live.sent_rows]
+    row_calls = []
     for row in rows:
-        if live and row_key(row) in live.sent_rows:
-            continue
         try:
-            calls = list(tool_calls(row["tool_calls"])) if row["tool_calls"] else []
+            row_calls.append(list(tool_calls(row["tool_calls"])) if row["tool_calls"] else [])
         except Exception:
-            calls = []
-        new_calls = []
-        for call in calls:
-            if call in earlier:
-                earlier.remove(call)
-            else:
-                new_calls.append(call)
+            row_calls.append([])
+    already_shown = _already_shown(row_calls, earlier_tools)
 
+    for r, (row, calls) in enumerate(zip(rows, row_calls)):
+        new_calls = [call for c, call in enumerate(calls) if (r, c) not in already_shown]
         reasoning = row["reasoning"]
         if (
             reasoning
             and reasoning not in emitted_reasoning
-            and len(new_calls) == len(calls)
+            and (new_calls or not calls)
         ):
             streamer.emit_reasoning(reasoning)
             emitted_reasoning.add(reasoning)
