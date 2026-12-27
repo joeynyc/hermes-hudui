@@ -8,13 +8,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Callable
 
 from watchfiles import Change, DefaultFilter, watch
 
 from .cache import clear_cache, clear_cache_prefixes
-from .collectors.utils import default_hermes_dir
+from .collectors.utils import database_signature, default_hermes_dir
 from .websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,10 @@ class _HermesFilter(DefaultFilter):
         return super().__call__(change, path)
 
 
+STATE_DB_CHECK_INTERVAL = 0.5  # seconds
+MIN_SESSIONS_ANNOUNCE_INTERVAL = 2.0  # seconds
+
+
 class FileWatcherService:
     """Service that watches Hermes data directory for changes."""
 
@@ -150,6 +155,7 @@ class FileWatcherService:
         self.hermes_dir = Path(default_hermes_dir(hermes_dir))
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._state_db_task: asyncio.Task | None = None
         self._on_change: Callable[[list[str], Path], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -172,6 +178,7 @@ class FileWatcherService:
 
         self._stop_event.clear()
         self._task = asyncio.create_task(self._watch_loop())
+        self._state_db_task = asyncio.create_task(self._watch_state_db())
         logger.info(f"File watcher started for {self.hermes_dir}")
 
     async def stop(self) -> None:
@@ -181,6 +188,7 @@ class FileWatcherService:
 
         self._stop_event.set()
         self._task.cancel()
+        self._state_db_task.cancel()
         try:
             await self._task
         except asyncio.CancelledError:
@@ -310,6 +318,33 @@ class FileWatcherService:
                     )
         except Exception:
             logger.exception("Error handling file changes")
+
+    async def _watch_state_db(self) -> None:
+        """Tell open pages that sessions or messages changed.
+
+        The watcher ignores state.db, which changes all the time while an agent
+        works. This only compares file times, only while a page is connected, and
+        clears no caches: a page refetches just its session list and transcript.
+        """
+        db_path = self.hermes_dir / "state.db"
+        seen = None
+        changed = False
+        announced_at = float("-inf")
+        while True:
+            await asyncio.sleep(STATE_DB_CHECK_INTERVAL)
+            if not ws_manager.get_connection_count():
+                seen = None
+                continue
+            # A commit becomes visible shortly after its last write to the file, so
+            # announce a change one round after noticing it.
+            now = time.monotonic()
+            if changed and now - announced_at >= MIN_SESSIONS_ANNOUNCE_INTERVAL:
+                changed = False
+                announced_at = now
+                await ws_manager.broadcast({"type": "sessions_changed"})
+            signature = await asyncio.to_thread(database_signature, db_path)
+            changed = changed or (seen is not None and signature != seen)
+            seen = signature
 
     async def _watch_loop(self) -> None:
         """Main watch loop - runs sync watcher in thread."""
