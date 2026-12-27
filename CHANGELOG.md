@@ -4,6 +4,9 @@ All notable changes to hermes-hudui are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Saving a profile** — only the settings you changed are written to `config.yaml`. Comments and settings that the form does not show, such as `model.api_key` and `model.max_tokens`, are no longer deleted. A `config.yaml` with a syntax error is no longer overwritten; the save is refused instead.
+
 ---
 
 ## [0.13.0] — 2026-12-22

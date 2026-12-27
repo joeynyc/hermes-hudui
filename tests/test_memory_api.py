@@ -113,6 +113,22 @@ def test_edit_ambiguous_match_is_rejected_without_writing(hermes_home: Path) -> 
     assert _read_entries("memory") == ["shared token A", "shared token B"]
 
 
+def test_exact_match_leaves_a_rewritten_entry_alone(hermes_home: Path) -> None:
+    add_entry(AddBody(target="memory", content="second, rewritten"))
+
+    with pytest.raises(HTTPException) as edited:
+        edit_entry(EditBody(target="memory", old_text="second", content="x", exact=True))
+    with pytest.raises(HTTPException) as deleted:
+        delete_entry(DeleteBody(target="memory", old_text="second", exact=True))
+    assert (edited.value.status_code, deleted.value.status_code) == (409, 409)
+    assert _read_entries("memory") == ["second, rewritten"]
+
+    # Also when other entries contain the same text
+    add_entry(AddBody(target="memory", content="second"))
+    edit_entry(EditBody(target="memory", old_text="second", content="2nd", exact=True))
+    assert _read_entries("memory") == ["second, rewritten", "2nd"]
+
+
 def test_edit_rejects_empty_content(hermes_home: Path) -> None:
     add_entry(AddBody(target="memory", content="x"))
     with pytest.raises(HTTPException) as exc:

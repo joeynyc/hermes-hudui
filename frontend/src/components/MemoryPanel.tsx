@@ -3,7 +3,7 @@ import { useApi } from '../hooks/useApi'
 import Panel, { CapacityBar } from './Panel'
 import { useTranslation } from '../i18n'
 
-async function memoryApi(method: string, body: Record<string, string>) {
+async function memoryApi(method: string, body: Record<string, string | boolean>) {
   const res = await fetch('/api/memory', {
     method,
     headers: { 'Content-Type': 'application/json' },
@@ -20,10 +20,12 @@ function MemoryEntry({
   entry,
   target,
   onMutate,
+  onEditing,
 }: {
   entry: any
   target: string
   onMutate: () => void
+  onEditing: (editing: boolean) => void
 }) {
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
@@ -35,11 +37,13 @@ function MemoryEntry({
   const startEdit = () => {
     setEditText(entry.text)
     setEditing(true)
+    onEditing(true)
     setError('')
   }
 
   const cancelEdit = () => {
     setEditing(false)
+    onEditing(false)
     setError('')
   }
 
@@ -52,8 +56,9 @@ function MemoryEntry({
     setBusy(true)
     setError('')
     try {
-      await memoryApi('PUT', { target, old_text: entry.text, content: trimmed })
+      await memoryApi('PUT', { target, old_text: entry.text, content: trimmed, exact: true })
       setEditing(false)
+      onEditing(false)
       onMutate()
     } catch (e: any) {
       setError(e.message)
@@ -70,7 +75,7 @@ function MemoryEntry({
     setBusy(true)
     setError('')
     try {
-      await memoryApi('DELETE', { target, old_text: entry.text })
+      await memoryApi('DELETE', { target, old_text: entry.text, exact: true })
       onMutate()
     } catch (e: any) {
       setError(e.message)
@@ -231,12 +236,30 @@ function AddEntryForm({ target, onMutate }: { target: string; onMutate: () => vo
 
 function MemoryEntries({ entries, target, onMutate }: { entries: any[]; target: string; onMutate: () => void }) {
   const { t } = useTranslation()
-  if (!entries?.length) return <div className="text-[13px]" style={{ color: 'var(--hud-text-dim)' }}>{t('memory.empty')}</div>
+  const [edited, setEdited] = useState<{ entry: any; index: number }[]>([])
+
+  // An entry can change on disk while its editor is open: keep it in place so
+  // the typed text is not lost.
+  const shown = [...entries]
+  for (const { entry, index } of edited) {
+    if (!entries.some(e => e.text === entry.text)) shown.splice(index, 0, entry)
+  }
+
+  if (!shown.length) return <div className="text-[13px]" style={{ color: 'var(--hud-text-dim)' }}>{t('memory.empty')}</div>
 
   return (
     <div className="space-y-1.5">
-      {entries.map((e: any) => (
-        <MemoryEntry key={e.text} entry={e} target={target} onMutate={onMutate} />
+      {shown.map((e: any, index) => (
+        <MemoryEntry
+          key={e.text}
+          entry={e}
+          target={target}
+          onMutate={onMutate}
+          onEditing={editing => setEdited(list => [
+            ...list.filter(item => item.entry.text !== e.text),
+            ...(editing ? [{ entry: e, index }] : []),
+          ])}
+        />
       ))}
     </div>
   )

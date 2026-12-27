@@ -2,6 +2,7 @@
 
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 try:
@@ -9,12 +10,24 @@ try:
 except ImportError:
     _yaml = None
 
+# libyaml's parser, many times faster. Absent when PyYAML was built without it.
+_CSafeLoader = getattr(_yaml, "CSafeLoader", None)
+
+
+def _parse_yaml(text: str):
+    if _CSafeLoader:
+        try:
+            return _yaml.load(text, Loader=_CSafeLoader)
+        except _yaml.YAMLError:
+            pass  # libyaml rejects a few files the Python parser reads, like {key:}
+    return _yaml.safe_load(text)
+
 
 def load_yaml(text: str) -> dict:
     """Parse YAML text, falling back to a simple key:value parser."""
     if _yaml:
         try:
-            data = _yaml.safe_load(text)
+            data = _parse_yaml(text)
             if isinstance(data, dict):
                 return data
         except Exception:
@@ -89,3 +102,19 @@ def parse_timestamp(value) -> Optional[datetime]:
     except (ValueError, TypeError, OSError):
         pass
     return None
+
+
+def database_signature(db_path: str | Path) -> list[tuple[int, int, int] | None]:
+    """Moves with every commit; reads file times only, never the database."""
+    signature = []
+    # SQLite puts the WAL next to the real file when the database is a symlink
+    for path in (db_path, os.path.realpath(db_path) + "-wal"):
+        try:
+            info = os.stat(path)
+        except OSError:
+            info = None
+        # Reading creates and removes an empty WAL: the same as none
+        signature.append(
+            (info.st_ino, info.st_mtime_ns, info.st_size) if info and info.st_size else None
+        )
+    return signature
