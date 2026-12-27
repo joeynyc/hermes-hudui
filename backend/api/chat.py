@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..chat import (
     ChatNotAvailableError,
@@ -68,6 +68,7 @@ class _ChatStreamingResponse(StreamingResponse):
 
 # Request/Response Models
 class CreateSessionRequest(BaseModel):
+    id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     profile: str | None = None
     model: str | None = None
 
@@ -107,7 +108,7 @@ def create_session(request: CreateSessionRequest) -> SessionResponse:
     """Create a new chat session."""
     try:
         session = chat_engine.create_session(
-            profile=request.profile, model=request.model
+            profile=request.profile, model=request.model, session_id=request.id
         )
         return SessionResponse(
             id=session.id,
