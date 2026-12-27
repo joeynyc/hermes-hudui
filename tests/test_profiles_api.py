@@ -101,6 +101,75 @@ def test_update_default_profile_writes_to_hermes_root(hermes_home: Path) -> None
     assert (hermes_home / "SOUL.md").read_text(encoding="utf-8") == "hi\n"
 
 
+CONFIG_WITH_EXTRAS = """\
+# Written by hand
+model:
+  provider: custom  # my server
+  default: "m1"
+  api_key: test-key
+  # Long answers
+  max_tokens: 9000
+
+toolsets:
+- web   # needed
+display: {skin: pirate, compact: true}
+mcp_servers:
+    files:   # four spaces
+        command: npx
+"""
+
+
+def _save(name: str, **changes) -> dict:
+    """Save the form the way the page does: everything it shows, plus the changes."""
+    form = get_profile_edit(name)
+    form.pop("name")
+    for key, value in changes.items():
+        form[key] = {**form[key], **value} if isinstance(value, dict) else value
+    return update_profile_edit(name, ProfileEditBody(**form))
+
+
+@pytest.mark.parametrize(
+    ("changes", "before", "after"),
+    [
+        ({"soul": "New soul"}, "", ""),
+        ({"model": {"default": "m2"}}, 'default: "m1"', "default: m2"),
+        ({"model": {"provider": "zai"}}, "provider: custom  #", "provider: zai  #"),
+        (
+            {"model": {"context_length": 8000}},
+            "max_tokens: 9000\n",
+            "max_tokens: 9000\n  context_length: 8000\n",
+        ),
+        ({"skin": "ares"}, "{skin: pirate, compact: true}", "{skin: ares, compact: true}"),
+        ({"toolsets": ["file", "web"]}, "- web ", "- file\n- web "),
+    ],
+)
+def test_update_changes_only_the_edited_setting(
+    hermes_home: Path, changes: dict, before: str, after: str
+) -> None:
+    config = _seed_profile(hermes_home, "work", {}) / "config.yaml"
+    config.write_text(CONFIG_WITH_EXTRAS, encoding="utf-8")
+
+    _save("work", **changes)
+
+    expected = CONFIG_WITH_EXTRAS.replace(before, after) if before else CONFIG_WITH_EXTRAS
+    assert config.read_text(encoding="utf-8") == expected
+
+
+def test_update_refuses_a_config_that_cannot_be_parsed(hermes_home: Path) -> None:
+    profile_dir = _seed_profile(hermes_home, "work", {})
+    broken = "model:\n  default: m1\n\tapi_key: test-key\n"
+    (profile_dir / "config.yaml").write_text(broken, encoding="utf-8")
+
+    with pytest.raises(HTTPException) as exc:
+        update_profile_edit(
+            "work", ProfileEditBody(model=ProfileModelEdit(default="m2"), soul="hi")
+        )
+
+    assert exc.value.status_code == 409
+    assert (profile_dir / "config.yaml").read_text(encoding="utf-8") == broken
+    assert not (profile_dir / "SOUL.md").exists()
+
+
 def test_invalid_profile_name_is_rejected(hermes_home: Path) -> None:
     with pytest.raises(HTTPException) as exc:
         get_profile_edit("../evil")
