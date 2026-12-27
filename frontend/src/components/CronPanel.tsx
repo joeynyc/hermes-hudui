@@ -29,6 +29,7 @@ interface CronJob {
   monitor_url?: string | null
   notepad_count?: number
   notepad?: { key: string; value: string }[]
+  manual_run?: { running: boolean; failed_at: string | null; exit_code: number | null }
   recent_runs?: { id: string; status: string; claimed_at?: string; error?: string }[]
 }
 
@@ -140,8 +141,8 @@ export default function CronPanel() {
                         </button>
                       ) : (
                         <>
-                          <button onClick={() => act(job.id, 'run')} disabled={!!busy} className="px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40" style={{ background: 'var(--hud-accent)', color: 'var(--hud-bg-deep)' }}>
-                            {isBusy('run') ? '...' : t('cron.run')}
+                          <button onClick={() => act(job.id, 'run')} disabled={!!busy || job.manual_run?.running} className="px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40" style={{ background: 'var(--hud-accent)', color: 'var(--hud-bg-deep)' }}>
+                            {isBusy('run') || job.manual_run?.running ? '...' : t('cron.run')}
                           </button>
                           <button onClick={() => act(job.id, 'pause')} disabled={!!busy} className="px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40" style={{ background: 'var(--hud-bg-hover)', color: 'var(--hud-text-dim)' }}>
                             {isBusy('pause') ? '...' : t('cron.pause')}
@@ -207,6 +208,12 @@ export default function CronPanel() {
 
                 {job.prompt && <div className="mt-2 text-[13px]" style={{ color: 'var(--hud-text-dim)' }}>{truncate(job.prompt, 120)}</div>}
                 {job.paused_reason && <div className="mt-1 text-[12px]" style={{ color: 'var(--hud-warning)' }}>{t('cron.pausedReason')}: {job.paused_reason}</div>}
+
+                {job.manual_run?.failed_at && (
+                  <div className="mt-1 text-[12px]" style={{ color: 'var(--hud-error)' }}>
+                    {t('cron.manualRunFailed')}: {timeAgo(job.manual_run.failed_at)} ({t('gateway.exitCode')} {job.manual_run.exit_code})
+                  </div>
+                )}
 
                 {(job.notepad_count || 0) > 0 && (
                   <div className="mt-2 text-[12px]" style={{ color: 'var(--hud-text-dim)' }}>

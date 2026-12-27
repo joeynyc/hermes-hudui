@@ -211,6 +211,10 @@ def send_and_stream(
         for event in streamer.iter_events():
             yield streamer.to_sse(event)
         yield "data: [DONE]\n\n"
+        # Not reached if the client left early, and a stopped stream ends without
+        # sending everything. Its tool calls then come with the next answer.
+        if streamer.last_row and not streamer._stopped.is_set():
+            session.delivered_row = streamer.last_row
 
     return _ChatStreamingResponse(
         session_id,
