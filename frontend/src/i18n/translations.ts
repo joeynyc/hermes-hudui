@@ -368,6 +368,7 @@ export const translations = {
     'cron.monitor': 'monitor',
     'cron.notepad': 'Notepad',
     'cron.recentRuns': 'Recent runs',
+    'cron.manualRunFailed': 'Manual run failed',
 
     // Projects
     'projects.title': 'Projects',
@@ -954,6 +955,7 @@ export const translations = {
     'cron.monitor': '监视',
     'cron.notepad': '记事本',
     'cron.recentRuns': '最近运行',
+    'cron.manualRunFailed': '手动运行失败',
 
     // Projects
     'projects.title': '项目',

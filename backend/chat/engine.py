@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
+from .live_tools import LiveTools, row_key, tool_calls
 from .models import (
     ChatSession,
     ComposerState,
@@ -35,15 +36,20 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 _WARNING_RE = re.compile(r"^⚠")
 
 
-def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
-    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events."""
+def _emit_tool_events(
+    streamer: "ChatStreamer", hermes_session_id: str, live: LiveTools | None = None
+) -> None:
+    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events.
+
+    Rows that ``live`` has already shown are left out.
+    """
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages
+                """SELECT timestamp, tool_calls, reasoning FROM messages
                    WHERE session_id = ?
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
                    ORDER BY timestamp ASC""",
@@ -57,8 +63,10 @@ def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
     # Emit every distinct reasoning block in timestamp order (interleaved with
     # tool calls), not just the first — multi-step agents write reasoning per
     # message. The set guards against a row's reasoning appearing more than once.
-    emitted_reasoning: set[str] = set()
+    emitted_reasoning: set[str] = live.sent_reasoning if live else set()
     for row in rows:
+        if live and row_key(row) in live.sent_rows:
+            continue
         reasoning = row["reasoning"]
         if reasoning and reasoning not in emitted_reasoning:
             streamer.emit_reasoning(reasoning)
@@ -66,19 +74,7 @@ def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
 
         if row["tool_calls"]:
             try:
-                calls = json.loads(row["tool_calls"])
-                if not isinstance(calls, list):
-                    calls = [calls]
-                for call in calls:
-                    fn = call.get("function", {})
-                    tool_id = (
-                        call.get("id") or call.get("call_id") or fn.get("name", "tool")
-                    )
-                    name = fn.get("name", "unknown")
-                    try:
-                        args = json.loads(fn.get("arguments", "{}"))
-                    except Exception:
-                        args = {}
+                for tool_id, name, args in tool_calls(row["tool_calls"]):
                     streamer.emit_tool_start(tool_id, name, args)
                     streamer.emit_tool_end(tool_id)
             except Exception:
@@ -314,12 +310,16 @@ class ChatEngine:
 
         def run_subprocess():
             process: subprocess.Popen | None = None
+            live_tools = LiveTools(
+                streamer, Path(default_hermes_dir()), content, session.hermes_session_id
+            )
             try:
                 process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=os.path.expanduser("~"),
+                    env=live_tools.env,
                 )
                 with self._state_lock:
                     owns_run = (
@@ -332,6 +332,7 @@ class ChatEngine:
                 if not owns_run:
                     self._terminate_process(process)
                     return
+                live_tools.start()
                 self._update_run_state(
                     session_id,
                     run_id,
@@ -394,6 +395,8 @@ class ChatEngine:
                     if not started_content and not stripped:
                         return
 
+                    if not started_content:
+                        live_tools.stop()  # the cards go above the answer
                     started_content = True
                     with self._state_lock:
                         state = self._run_state.get(session_id)
@@ -428,6 +431,7 @@ class ChatEngine:
 
                 process.wait()
                 stderr_thread.join(timeout=2)
+                live_tools.stop()
 
                 hermes_session_id = (
                     captured_session_id[0] if captured_session_id else None
@@ -442,7 +446,7 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id)
+                    _emit_tool_events(streamer, hermes_session_id, live=live_tools)
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")
@@ -459,6 +463,7 @@ class ChatEngine:
                 self._update_run_state(session_id, run_id, status="error")
                 streamer.emit_error(f"Failed to run hermes: {e}")
             finally:
+                live_tools.stop()
                 with self._state_lock:
                     state = self._run_state.get(session_id)
                     if state and state.get("run_id") == run_id:
