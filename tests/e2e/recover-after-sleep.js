@@ -119,10 +119,11 @@ async function main() {
       assert.equal(await live.count(), 0)
       server.answers = true
       server.accepts = true
-      while (!await live.count()) {
+      for (let i = 0; i < 100 && !await live.count(); i++) {
         await page.clock.runFor(100)
         await settle(page)
       }
+      assert.equal(await live.count(), 1, 'the page reconnects')
       await page.clock.runFor(2500)
       server.holdCron = true
       await tab(/Cron$/)
