@@ -37,28 +37,45 @@ _WARNING_RE = re.compile(r"^⚠")
 
 
 def _emit_tool_events(
-    streamer: "ChatStreamer", hermes_session_id: str, live: LiveTools | None = None
+    streamer: "ChatStreamer",
+    hermes_session_id: str,
+    delivered_row: tuple[int, float] | None = None,
+    live: LiveTools | None = None,
 ) -> None:
-    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events.
+    """Emit the hermes session's tool calls and reasoning after ``delivered_row``.
+
+    That row is only trusted while state.db still holds it for this session.
+    Otherwise the session is new, or the file was recreated and ids started
+    over, and everything is emitted: repeating is better than losing.
 
     Rows that ``live`` has already shown are left out.
     """
+    row_id, timestamp = delivered_row or (None, None)
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT timestamp, tool_calls, reasoning FROM messages
+                """SELECT rowid AS id, timestamp, tool_calls, reasoning
+                   FROM messages
                    WHERE session_id = ?
+                     AND rowid > IFNULL(
+                         (SELECT rowid FROM messages
+                          WHERE rowid = ? AND session_id = ? AND timestamp = ?), 0
+                     )
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
                    ORDER BY timestamp ASC""",
-                (hermes_session_id,),
+                (hermes_session_id, row_id, hermes_session_id, timestamp),
             ).fetchall()
         finally:
             conn.close()
     except Exception:
         return
+
+    if rows:
+        newest = max(rows, key=lambda row: row["id"])
+        streamer.last_row = (newest["id"], newest["timestamp"])
 
     # Emit every distinct reasoning block in timestamp order (interleaved with
     # tool calls), not just the first — multi-step agents write reasoning per
@@ -446,7 +463,9 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id, live=live_tools)
+                    _emit_tool_events(
+                        streamer, hermes_session_id, session.delivered_row, live=live_tools
+                    )
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")
