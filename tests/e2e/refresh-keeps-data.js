@@ -17,7 +17,7 @@ const transcript = last => ({
   })),
 })
 const bodies = {
-  '/api/dashboard': dashboard('model-one'),
+  '/api/dashboard/overview': dashboard('model-one'),
   '/api/sessions': { sessions: [{ id: 'synthetic', title: 'Synthetic session', source: 'cli' }] },
   [messagesURL]: transcript('last-one'),
 }
@@ -70,11 +70,11 @@ async function main() {
     await text('Synthetic session').waitFor()
     changed('skills')
     await page.waitForTimeout(100)
-    assert.equal(hits['/api/dashboard'], 1, 'an unmounted panel must not refetch')
-    bodies['/api/dashboard'] = dashboard('model-two')
+    assert.equal(hits['/api/dashboard/overview'], 1, 'an unmounted panel must not refetch')
+    bodies['/api/dashboard/overview'] = dashboard('model-two')
     hold = true
     await tab(/Dashboard$/)
-    await requested('/api/dashboard', 2)
+    await requested('/api/dashboard/overview', 2)
     assert.equal(await text('model-one').isVisible(), true, 'old data stays while refetching')
     release()
     await text('model-two').waitFor()
@@ -102,9 +102,9 @@ async function main() {
     console.log('Open transcript kept its scroll position and showed the new messages.')
 
     // A failed refetch leaves the last good data in place.
-    delete bodies['/api/dashboard']
+    delete bodies['/api/dashboard/overview']
     changed('skills')
-    const failed = page.waitForResponse(response => response.url().endsWith('/api/dashboard'))
+    const failed = page.waitForResponse(response => response.url().endsWith('/api/dashboard/overview'))
     await page.getByRole('button', { name: /Close$/i }).click()
     await tab(/Dashboard$/)
     assert.equal((await failed).status(), 503)
