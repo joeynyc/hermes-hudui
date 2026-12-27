@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -12,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from backend.collectors.cron import collect_cron
 
+from ..websocket_manager import ws_manager
 from .serialize import to_dict
 
 router = APIRouter()
@@ -38,6 +42,55 @@ def _run(action: str, job_id: str) -> None:
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace").strip() or f"hermes cron {action} failed"
         raise HTTPException(status_code=500, detail=detail)
+
+
+@dataclass
+class _ManualRun:
+    running: bool = True
+    failed_at: str | None = None
+    exit_code: int | None = None
+
+
+# The latest run of each job that was started from the HUD, by job id
+_manual_runs: dict[str, _ManualRun] = {}
+_manual_runs_lock = threading.Lock()
+
+
+def _start_run(job_id: str) -> None:
+    """Start a job and return at once: ``hermes cron run`` exits when the job is done.
+
+    The process gets its own session and no pipe to the HUD, so that the job
+    outlives the server. Its output is dropped: it has no size limit and can hold
+    secrets, and Hermes keeps its own record of every run.
+    """
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail="invalid cron job id")
+    hermes = _hermes()
+    if not any(job.id == job_id for job in collect_cron(history=False).jobs):
+        raise HTTPException(status_code=404, detail="cron job not found")
+    with _manual_runs_lock:
+        previous = _manual_runs.get(job_id)
+        if previous and previous.running:
+            raise HTTPException(status_code=409, detail="this job is already running")
+        process = subprocess.Popen(
+            [hermes, "cron", "run", "--", job_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        run = _manual_runs[job_id] = _ManualRun()
+    threading.Thread(target=_finish_run, args=(process, run), daemon=True).start()
+
+
+def _finish_run(process: subprocess.Popen, run: _ManualRun) -> None:
+    """Wait for a run to end, keep its failure for the Cron tab and refresh open pages."""
+    exit_code = process.wait()
+    if exit_code != 0:
+        run.failed_at = datetime.now(timezone.utc).isoformat()
+        run.exit_code = exit_code
+    run.running = False
+    ws_manager.broadcast_from_thread({"type": "data_changed", "data_types": ["cron"]})
 
 
 class CreateCronBody(BaseModel):
@@ -162,7 +215,11 @@ def _run_create(body: CreateCronBody) -> None:
 
 @router.get("/cron")
 def get_cron():
-    return to_dict(collect_cron())
+    state = to_dict(collect_cron())
+    for job in state["jobs"]:
+        if run := _manual_runs.get(job["id"]):
+            job["manual_run"] = to_dict(run)
+    return state
 
 
 @router.post("/cron")
@@ -187,7 +244,7 @@ def resume_job(job_id: str):
 
 @router.post("/cron/{job_id}/run")
 def run_job(job_id: str):
-    _run("run", job_id)
+    _start_run(job_id)
     return {"status": "ok"}
 
 

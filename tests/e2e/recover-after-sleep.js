@@ -20,7 +20,7 @@ async function main() {
     const open = async () => {
       const page = await browser.newPage({ serviceWorkers: 'block' })
       page.setDefaultTimeout(5000)
-      const server = { sockets: [], answers: true, accepts: true, cron: jobs('job-one'), cronReads: 0, holdCron: false, deadConnections: 0, chatAborted: false }
+      const server = { sockets: [], answers: true, accepts: true, cron: jobs('job-one'), cronReads: 0, holdCron: false, deadReads: [], chatAborted: false }
       await page.clock.install({ time: new Date('2026-01-01T12:00:00') })
       await page.addInitScript(chat => {
         localStorage.setItem('hud-booted', 'true')
@@ -49,7 +49,7 @@ async function main() {
         if (pathname === CRON) {
           server.cronReads++
           // A request on a dead connection: no answer, no error
-          if (server.holdCron || server.deadConnections-- > 0) return
+          if (server.holdCron || server.deadReads.shift()) return
           return route.fulfill({ json: server.cron })
         }
         if (pathname === '/api/chat/available') return route.fulfill({ json: { available: true } })
@@ -96,8 +96,10 @@ async function main() {
       server.answers = true
       server.accepts = true
       server.holdCron = false
-      server.deadConnections = 2 // reused by the first requests after the reconnect
-      for (let i = 0; i < 8; i++) {
+      // Dead connections reused after the reconnect. The page asks twice, and one answer
+      // must not make it forget the other request.
+      server.deadReads = [true, true, true, false]
+      for (let i = 0; i < 12; i++) {
         await page.clock.runFor(1000)
         await settle(page)
       }

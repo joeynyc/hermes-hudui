@@ -6,9 +6,10 @@ type AnyToolPart = DynamicToolUIPart | ToolUIPart<UITools>
 
 interface ToolCallCardProps {
   part: AnyToolPart
+  isActive: boolean  // whether the turn is still streaming
 }
 
-export default function ToolCallCard({ part }: ToolCallCardProps) {
+export default function ToolCallCard({ part, isActive }: ToolCallCardProps) {
   const [expanded, setExpanded] = useState(false)
 
   const toolName = isStaticToolUIPart(part)
@@ -17,8 +18,15 @@ export default function ToolCallCard({ part }: ToolCallCardProps) {
   const toolCallId = part.toolCallId
   const state = part.state
 
-  const isRunning = state === 'input-streaming' || state === 'input-available'
+  const isUnfinished = state === 'input-streaming' || state === 'input-available'
+  const isRunning = isUnfinished && isActive
+  const isStopped = isUnfinished && !isActive
   const isError = state === 'output-error'
+  const statusColor = isRunning
+    ? 'var(--hud-warning)'
+    : isStopped
+      ? 'var(--hud-text-dim)'
+      : isError ? 'var(--hud-error)' : 'var(--hud-success)'
   const isDone = state === 'output-available'
 
   const input = 'input' in part ? part.input : undefined
@@ -29,7 +37,7 @@ export default function ToolCallCard({ part }: ToolCallCardProps) {
     <div
       className="my-2 text-[12px]"
       style={{
-        borderLeft: `2px solid ${isRunning ? 'var(--hud-warning)' : isError ? 'var(--hud-error)' : 'var(--hud-success)'}`,
+        borderLeft: `2px solid ${statusColor}`,
         background: 'var(--hud-bg-surface)',
       }}
     >
@@ -40,12 +48,8 @@ export default function ToolCallCard({ part }: ToolCallCardProps) {
         style={{ color: 'var(--hud-text)' }}
       >
         <div className="flex items-center gap-2">
-          <span
-            style={{
-              color: isRunning ? 'var(--hud-warning)' : isError ? 'var(--hud-error)' : 'var(--hud-success)',
-            }}
-          >
-            {isRunning ? '▸' : isError ? '✗' : '✓'}
+          <span style={{ color: statusColor }}>
+            {isRunning ? '▸' : isStopped ? '■' : isError ? '✗' : '✓'}
           </span>
           <span className="font-bold">{toolName}</span>
           {isRunning && (
@@ -53,6 +57,7 @@ export default function ToolCallCard({ part }: ToolCallCardProps) {
               running...
             </span>
           )}
+          {isStopped && <span style={{ color: 'var(--hud-text-dim)' }}>stopped</span>}
         </div>
         <span style={{ color: 'var(--hud-text-dim)' }}>{expanded ? '▼' : '▶'}</span>
       </button>

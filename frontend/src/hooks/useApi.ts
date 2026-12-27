@@ -1,30 +1,31 @@
 import useSWR, { mutate } from 'swr'
 
-let pending = new AbortController()
+// Data requests on their way, with the time they were sent
+const inFlight = new Map<AbortController, number>()
 
-/** When the server last answered a data request. */
-export let answeredAt = 0
-
-/** Ask again for all data still on its way: a dead connection may never report an error. */
-export function restartRequests() {
-  const old = pending
-  pending = new AbortController()
-  old.abort()
+/** Ask again for data that has been on its way this long: a dead connection may never report an error. */
+export function restartRequests(minAge = 0) {
+  const sentBefore = Date.now() - minAge
+  for (const [request, sentAt] of inFlight) {
+    if (sentAt <= sentBefore) request.abort()
+  }
 }
 
 const fetcher = async (url: string) => {
   for (;;) {
-    const { signal } = pending
+    const request = new AbortController()
+    inFlight.set(request, Date.now())
     try {
-      const res = await fetch(url, { signal })
-      answeredAt = Date.now()
+      const res = await fetch(url, { signal: request.signal })
       if (!res.ok) {
         const text = await res.text()
         throw new Error(`${res.status}: ${text}`)
       }
       return await res.json()
     } catch (err) {
-      if (!signal.aborted) throw err
+      if (!request.signal.aborted) throw err
+    } finally {
+      inFlight.delete(request)
     }
   }
 }

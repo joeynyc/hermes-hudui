@@ -99,11 +99,29 @@ class EditBody(BaseModel):
     target: MemoryTarget
     old_text: str
     content: str
+    exact: bool = False  # old_text is the whole entry, as the Memory tab shows it
 
 
 class DeleteBody(BaseModel):
     target: MemoryTarget
     old_text: str
+    exact: bool = False
+
+
+def _find_entry(entries: list[str], old_text: str, exact: bool) -> int:
+    if exact:
+        # A page can show an entry that an agent has rewritten since.
+        if old_text not in entries:
+            raise HTTPException(
+                409, "This entry was changed or removed in the meantime. Nothing was saved."
+            )
+        return entries.index(old_text)
+    matches = [i for i, e in enumerate(entries) if old_text in e]
+    if not matches:
+        raise HTTPException(404, "No entry matches old_text")
+    if len(matches) > 1:
+        raise HTTPException(409, "Multiple entries match — use a more specific old_text")
+    return matches[0]
 
 
 @router.post("/memory")
@@ -127,19 +145,14 @@ def add_entry(body: AddBody):
 
 @router.put("/memory")
 def edit_entry(body: EditBody):
-    """Replace a memory entry (matched by old_text substring)."""
+    """Replace a memory entry (matched by old_text, a substring unless exact)."""
     new_content = body.content.strip()
     if not new_content:
         raise HTTPException(400, "content cannot be empty")
 
     def do():
         entries = _read_entries(body.target)
-        matches = [i for i, e in enumerate(entries) if body.old_text in e]
-        if not matches:
-            raise HTTPException(404, "No entry matches old_text")
-        if len(matches) > 1:
-            raise HTTPException(409, "Multiple entries match — use a more specific old_text")
-        entries[matches[0]] = new_content
+        entries[_find_entry(entries, body.old_text, body.exact)] = new_content
         _write_entries(body.target, entries)
         return {"ok": True, "entry_count": len(entries)}
 
@@ -148,16 +161,11 @@ def edit_entry(body: EditBody):
 
 @router.delete("/memory")
 def delete_entry(body: DeleteBody):
-    """Remove a memory entry (matched by old_text substring)."""
+    """Remove a memory entry (matched by old_text, a substring unless exact)."""
 
     def do():
         entries = _read_entries(body.target)
-        matches = [i for i, e in enumerate(entries) if body.old_text in e]
-        if not matches:
-            raise HTTPException(404, "No entry matches old_text")
-        if len(matches) > 1:
-            raise HTTPException(409, "Multiple entries match — use a more specific old_text")
-        entries.pop(matches[0])
+        entries.pop(_find_entry(entries, body.old_text, body.exact))
         _write_entries(body.target, entries)
         return {"ok": True, "entry_count": len(entries)}
 

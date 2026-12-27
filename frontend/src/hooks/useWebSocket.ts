@@ -1,9 +1,9 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { mutate } from 'swr'
-import { answeredAt, restartRequests } from './useApi'
+import { restartRequests } from './useApi'
 
 interface WebSocketMessage {
-  type: 'data_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
+  type: 'data_changed' | 'sessions_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
   data_types?: string[]
   data_type?: string
   keys?: string[]
@@ -30,7 +30,7 @@ const HEARTBEAT_MS = 10_000
 const ANSWER_TIMEOUT_MS = 10_000
 const URGENT_TIMEOUT_MS = 2000 // longer on a slow connection
 const CONNECT_TIMEOUT_MS = 3000
-const RESTART_AFTER_MS = 2000
+const RESTART_AFTER_MS = [2000, 6000, 14_000, 30_000]
 const SLEPT_MS = 5000 // no tick for this long
 const MISSED_POLL_MS = 30_000
 const MAX_RETRY_MS = 3000
@@ -56,6 +56,57 @@ function catchUp() {
   const paths = [...missedPaths]
   missedPaths.clear()
   mutate((key) => typeof key === 'string' && paths.some((path) => key.startsWith(path)))
+}
+
+// How long a request may hold up the next refetch of the session list
+const SESSIONS_MAX_WAIT_MS = 20_000
+// A file change refetches the dashboard as well, as often as every 5 seconds while
+// an agent works. Session changes only add to that when it has been quiet.
+const OVERVIEW_MIN_REFRESH_MS = 10_000
+const OVERVIEW = '/api/dashboard/overview'
+
+let refreshingSessions = false
+let sessionsChangedAgain = false
+let overviewTimer: ReturnType<typeof setTimeout> | undefined
+let overviewRefreshedAt = 0
+
+function noteDashboardRefresh() {
+  clearTimeout(overviewTimer)
+  overviewTimer = undefined
+  overviewRefreshedAt = Date.now()
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// The session list and an open transcript, but not search results
+const isSessionKey = (key: unknown) =>
+  typeof key === 'string' && /^\/api\/sessions(\?|$|\/[^/]+\/messages)/.test(key)
+
+// Sessions or messages changed. One round at a time, and a pause as long as the
+// round took, so that a busy agent does not fill up a slow connection.
+async function refreshSessions() {
+  if (document.visibilityState === 'hidden') {
+    missedPaths.add('/api/sessions')
+    missedPaths.add(OVERVIEW)
+    return
+  }
+
+  overviewTimer ??= setTimeout(() => {
+    noteDashboardRefresh()
+    if (document.visibilityState === 'hidden') missedPaths.add(OVERVIEW)
+    else mutate(OVERVIEW)
+  }, Math.max(0, overviewRefreshedAt + OVERVIEW_MIN_REFRESH_MS - Date.now()))
+
+  sessionsChangedAgain = true
+  if (refreshingSessions) return
+  refreshingSessions = true
+  while (sessionsChangedAgain) {
+    sessionsChangedAgain = false
+    const started = Date.now()
+    await Promise.race([mutate(isSessionKey), sleep(SESSIONS_MAX_WAIT_MS)])
+    await sleep(Date.now() - started)
+  }
+  refreshingSessions = false
 }
 
 export function useWebSocket(): UseWebSocketReturn {
@@ -150,13 +201,15 @@ export function useWebSocket(): UseWebSocketReturn {
       setStatus('connected')
       if (outdatedRef.current) {
         restartRequests()
-        // The browser may reuse a data connection that died as well. Giving up on the
-        // request closes it. Only twice, as the server can also just be slow.
-        const openedAt = Date.now()
-        for (const wait of [RESTART_AFTER_MS, 3 * RESTART_AFTER_MS]) {
+        // The browser may reuse data connections that died as well, up to six. Giving up
+        // on a request closes its connection. Look at each request on its own: SWR waits
+        // for the newest one, even if an older one for the same data was answered. The
+        // pauses grow, as the server can also just be slow.
+        const minAge = Math.max(RESTART_AFTER_MS[0], 3 * roundTripRef.current)
+        for (const wait of RESTART_AFTER_MS) {
           setTimeout(() => {
-            if (wsRef.current === ws && answeredAt < openedAt) restartRequests()
-          }, Math.max(wait, 3 * roundTripRef.current))
+            if (wsRef.current === ws) restartRequests(minAge)
+          }, Math.max(wait, minAge))
         }
       }
       heard()
@@ -173,19 +226,24 @@ export function useWebSocket(): UseWebSocketReturn {
           return
         }
         const data: WebSocketMessage = JSON.parse(event.data)
+        if (data.type === 'sessions_changed') {
+          void refreshSessions()
+          return
+        }
         setLastMessage(data)
 
         // Handle data change notifications
         if (data.type === 'data_changed') {
           const changedTypes = data.data_types || (data.data_type ? [data.data_type] : [])
           if (!changedTypes.length) return
+          noteDashboardRefresh()
 
           // Map data types to API paths and trigger SWR revalidation
           const typeToPath: Record<string, string> = {
             sessions: '/sessions',
             skills: '/skills',
-            memory: '/state',
-            user: '/state',
+            memory: '/memory',
+            user: '/memory',
             patterns: '/patterns',
             profiles: '/profiles',
             cron: '/cron',
@@ -197,12 +255,18 @@ export function useWebSocket(): UseWebSocketReturn {
             gateway: '/gateway',
             plugins: '/plugins',
             'model-info': '/model-info',
+            providers: '/providers',
+            // Not `sudo`: every log line sends that, and /sudo searches all messages
+            'sudo-config': '/sudo',
           }
+          // Panels besides Profiles and Health that show values from config.yaml
+          const configTypes = ['providers', 'model-info', 'gateway', 'sudo-config']
+          const affectedTypes = changedTypes.includes('config') ? [...changedTypes, ...configTypes] : changedTypes
 
           const healthTypes = new Set(['health', 'config', 'gateway', 'plugins', 'model-info'])
 
           // Silently revalidate matching SWR keys (keep stale data, update in background)
-          changedTypes.forEach((dataType) => {
+          affectedTypes.forEach((dataType) => {
             if (healthTypes.has(dataType)) {
               revalidateHealth()
             }

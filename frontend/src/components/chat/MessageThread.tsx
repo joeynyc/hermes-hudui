@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import type { UIMessage } from 'ai'
 import { isTextUIPart, isReasoningUIPart, isToolUIPart } from 'ai'
 import MessageBubble from './MessageBubble'
@@ -11,16 +11,39 @@ interface MessageThreadProps {
   onRegenerate?: (messageId: string) => void
 }
 
-export default function MessageThread({ messages, isStreaming, onRegenerate }: MessageThreadProps) {
-  const bottomRef = useRef<HTMLDivElement>(null)
+// The final answer can differ from the text that was streamed. A 'data-replaced'
+// part then takes back all text since the last tool call.
+function isReplaced(message: UIMessage, partIndex: number) {
+  const next = message.parts.slice(partIndex + 1).find((p) => isToolUIPart(p) || p.type === 'data-replaced')
+  return next?.type === 'data-replaced'
+}
 
-  // Auto-scroll to bottom on new messages
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+export default function MessageThread({ messages, isStreaming, onRegenerate }: MessageThreadProps) {
+  const threadRef = useRef<HTMLDivElement>(null)
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const openedRef = useRef(false)
+
+  // Open at the newest message, before the first paint; auto-scroll to later ones
+  useLayoutEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: openedRef.current ? 'smooth' : 'auto' })
+    openedRef.current = true
   }, [messages])
 
+  // The diagnostics row below loads later and shrinks the thread: stay at the bottom
+  useEffect(() => {
+    const thread = threadRef.current
+    if (!thread) return
+    let height = thread.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (thread.scrollHeight - thread.scrollTop - height <= 1) thread.scrollTop = thread.scrollHeight
+      height = thread.clientHeight
+    })
+    observer.observe(thread)
+    return () => observer.disconnect()
+  }, [])
+
   return (
-    <div className="flex-1 overflow-y-auto p-2 space-y-1">
+    <div ref={threadRef} className="flex-1 overflow-y-auto p-2 space-y-1">
       {messages.length === 0 ? (
         <div className="h-full flex items-center justify-center">
           <div className="text-center" style={{ color: 'var(--hud-text-dim)' }}>
@@ -40,9 +63,9 @@ export default function MessageThread({ messages, isStreaming, onRegenerate }: M
                   return <ReasoningBlock key={partIndex} content={part.text} />
                 }
                 if (isToolUIPart(part)) {
-                  return <ToolCallCard key={partIndex} part={part} />
+                  return <ToolCallCard key={partIndex} part={part} isActive={isStreamingThis} />
                 }
-                if (isTextUIPart(part) && part.text) {
+                if (isTextUIPart(part) && part.text && !isReplaced(message, partIndex)) {
                   return (
                     <MessageBubble
                       key={partIndex}

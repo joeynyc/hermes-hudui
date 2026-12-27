@@ -4,20 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
-from ..cache import get_cached_or_compute
 from .memory import MEMORY_MAX_CHARS, USER_MAX_CHARS
 from .models import ProfileInfo, ProfilesState
 from .utils import default_hermes_dir, safe_get
 
 _ALIAS_BIN_DIRS = [os.path.expanduser("~/.local/bin"), "/usr/local/bin"]
+
+# A local server whose health check timed out is reported as stopped for this
+# long without waiting for it again; each request rechecks it in the background.
+_TIMED_OUT_TTL = 45
+
+# server origin -> time.time() of its last check, only for checks that timed out
+_timed_out_servers: dict[str, float] = {}
+# skills dir -> ({directory: change time}, SKILL.md count, time.time() of the walk)
+_skill_counts: dict[str, tuple[dict[str, int], int, float]] = {}
 
 
 def _parse_yaml_simple(text: str) -> dict:
@@ -161,12 +173,43 @@ def _read_session_stats(profile_dir: Path) -> dict:
     return stats
 
 
-def _count_skills(profile_dir: Path) -> int:
-    """Count SKILL.md files in profile's skills directory."""
-    skills_dir = profile_dir / "skills"
-    if not skills_dir.exists():
+def _change_time(path: str) -> int:
+    try:
+        return os.stat(path).st_ctime_ns
+    except OSError:
         return 0
-    return sum(1 for _ in skills_dir.rglob("SKILL.md"))
+
+
+def _count_skills(profile_dir: Path) -> int:
+    """Count SKILL.md files in profile's skills directory.
+
+    The count is reused while no directory in the tree has changed: adding,
+    removing or renaming an entry always updates its directory's change time.
+    """
+    root = str(profile_dir / "skills")
+    cached = _skill_counts.get(root)
+    if cached and all(_change_time(d) == t for d, t in cached[0].items()):
+        return cached[1]
+    started = time.time()
+    change_times = {}
+    count = 0
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        change_times[directory] = _change_time(directory)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count += entry.name == "SKILL.md"
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+        except OSError:
+            pass
+    # Change times are coarse. After a change in the last 2 s, a further one
+    # could get the same time and go unnoticed, so count again next time.
+    if max(change_times.values()) < (started - 2) * 1e9:
+        _skill_counts[root] = (change_times, count, started)
+    return count
 
 
 def _count_cron_jobs(profile_dir: Path) -> int:
@@ -204,28 +247,38 @@ def _read_api_keys(profile_dir: Path) -> list[str]:
     return keys
 
 
-def _check_gateway_status(profile_name: str) -> str:
-    """Check systemd gateway service status."""
-    service = (
+def _gateway_service(profile_name: str) -> str:
+    return (
         f"hermes-gateway-{profile_name}"
         if profile_name != "default"
         else "hermes-gateway"
     )
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-active", service],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        status = result.stdout.strip()
-        if status == "active":
-            return "active"
-        elif status == "inactive":
-            return "inactive"
-        return "unknown"
-    except Exception:
-        return "unknown"
+
+
+def _check_gateway_statuses(profile_names: list[str]) -> dict[str, str]:
+    """Check systemd gateway services, with one systemctl call if possible."""
+    services = dict.fromkeys(_gateway_service(name) for name in profile_names)
+    # systemctl prints one line per plain name. Globs, templates and names with
+    # a suffix can expand, reorder or merge, so those are asked for on their own.
+    plain = [s for s in services if re.fullmatch(r"[A-Za-z0-9_-]{1,200}", s)]
+    statuses = {}
+    for batch in [plain, *([s] for s in services if s not in plain)]:
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "is-active", *batch],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            lines = result.stdout.splitlines()
+        except Exception:
+            lines = []
+        if len(lines) == len(batch):
+            statuses.update(zip(batch, lines))
+    return {
+        s: statuses[s] if statuses.get(s) in ("active", "inactive") else "unknown"
+        for s in services
+    }
 
 
 def _check_server_status(base_url: str) -> str:
@@ -246,6 +299,47 @@ def _check_server_status(base_url: str) -> str:
         return "running" if resp.status == 200 else "stopped"
     except (URLError, OSError, ValueError):
         return "stopped"
+
+
+def _server_origin(base_url: str) -> str:
+    """scheme://host:port part of base_url, all that the health check uses."""
+    return "/".join(base_url.split("/", 3)[:3])
+
+
+def _check_server(origin: str) -> str:
+    """Check a server and remember whether the check timed out."""
+    started = time.time()
+    status = _check_server_status(origin)
+    if status == "stopped" and time.time() - started > 1:
+        _timed_out_servers[origin] = started
+    else:
+        _timed_out_servers.pop(origin, None)
+    return status
+
+
+def _server_status(origin: str) -> str:
+    """Status of a server, without waiting for one that just timed out."""
+    now = time.time()
+    if now - _timed_out_servers.get(origin, 0) >= _TIMED_OUT_TTL:
+        return _check_server(origin)
+    threading.Thread(target=_check_server, args=(origin,), daemon=True).start()
+    return "stopped"
+
+
+def profile_cache_entries() -> list[dict]:
+    """Reused data, in the format of backend.cache.get_cache_stats()."""
+    now = time.time()
+    times = [(f"profile_skills:{k}", v[2]) for k, v in list(_skill_counts.items())]
+    times += [(f"profile_server:{k}", t) for k, t in list(_timed_out_servers.items())]
+    return [{"key": key, "age_seconds": now - t} for key, t in times]
+
+
+def clear_profile_cache() -> int:
+    """Forget all reused data. Returns count cleared."""
+    count = len(_skill_counts) + len(_timed_out_servers)
+    _skill_counts.clear()
+    _timed_out_servers.clear()
+    return count
 
 
 def _collect_single_profile(
@@ -310,8 +404,6 @@ def _collect_single_profile(
     skill_count = _count_skills(profile_dir)
     cron_count = _count_cron_jobs(profile_dir)
     api_keys = _read_api_keys(profile_dir)
-    gateway = _check_gateway_status(name)
-    server = _check_server_status(base_url)
     try:
         port = urlparse(base_url).port if base_url else None
     except Exception:
@@ -352,49 +444,39 @@ def _collect_single_profile(
         skill_count=skill_count,
         cron_job_count=cron_count,
         api_keys=api_keys,
-        gateway_status=gateway,
-        server_status=server,
         has_alias=has_alias,
         compression_enabled=comp_enabled,
         compression_model=comp_model,
     )
 
 
-def _do_collect_profiles(hermes_path: Path) -> ProfilesState:
-    """Actually collect all profile data (internal, uncached)."""
-    profiles = []
+def collect_profiles(hermes_dir: str | None = None) -> ProfilesState:
+    """Collect data for all Hermes profiles."""
+    if hermes_dir is None:
+        hermes_dir = default_hermes_dir()
+
+    hermes_path = Path(hermes_dir)
 
     # Default profile is the hermes_dir itself
-    default_profile = _collect_single_profile(hermes_path, "default", is_default=True)
-    profiles.append(default_profile)
+    dirs = [(hermes_path, "default", True)]
 
     # Scan profiles subdirectory
     profiles_dir = hermes_path / "profiles"
     if profiles_dir.is_dir():
         for entry in sorted(profiles_dir.iterdir()):
             if entry.is_dir() and not entry.name.startswith("."):
-                profile = _collect_single_profile(entry, entry.name)
-                profiles.append(profile)
+                dirs.append((entry, entry.name, False))
+
+    # One worker per possible server, so that hung ones time out together
+    with ThreadPoolExecutor(max_workers=len(dirs) + 1) as pool:
+        gateways = pool.submit(_check_gateway_statuses, [name for _, name, _ in dirs])
+        profiles = [_collect_single_profile(*profile) for profile in dirs]
+        origins = {_server_origin(p.base_url) for p in profiles}
+        servers = {origin: pool.submit(_server_status, origin) for origin in origins}
+
+    for profile in profiles:
+        service = _gateway_service(profile.name)
+        profile.gateway_status = gateways.result()[service]
+        profile.server_status = servers[_server_origin(profile.base_url)].result()
 
     return ProfilesState(profiles=profiles)
-
-
-def collect_profiles(hermes_dir: str | None = None) -> ProfilesState:
-    """Collect data for all Hermes profiles (cached)."""
-    if hermes_dir is None:
-        hermes_dir = default_hermes_dir()
-
-    hermes_path = Path(hermes_dir)
-
-    # Monitor both main dir and profiles subdir
-    paths_to_monitor = [hermes_path]
-    profiles_dir = hermes_path / "profiles"
-    if profiles_dir.exists():
-        paths_to_monitor.append(profiles_dir)
-
-    return get_cached_or_compute(
-        cache_key=f"profiles:{hermes_dir}",
-        compute_fn=lambda: _do_collect_profiles(hermes_path),
-        dir_paths=paths_to_monitor,
-        ttl=45,  # 45 second cache
-    )
