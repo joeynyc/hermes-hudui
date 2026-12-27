@@ -22,24 +22,25 @@ def _read_config(hermes_path: Path) -> dict:
 
 
 def _read_models_cache(hermes_path: Path) -> dict:
-    """Parse models_dev_cache.json — cached because it's ~1.8MB."""
+    """Parse models_dev_cache.json — cached because it's several MB.
+
+    The result is shared between requests: do not change it.
+    """
     path = hermes_path / "models_dev_cache.json"
 
     def _compute() -> dict:
-        if not path.exists():
-            return {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
 
-    return get_cached_or_compute(
-        cache_key=f"models_dev_cache:{path}",
-        compute_fn=_compute,
-        file_paths=[path],
-        ttl=3600,  # file only changes on a refresh tick
-    )
+    try:
+        return get_cached_or_compute(
+            cache_key=f"models_dev_cache:{path}",
+            compute_fn=_compute,
+            file_paths=[path],
+            ttl=3600,  # file only changes on a refresh tick
+        )
+    except Exception:
+        return {}  # not cached, so a file that becomes readable is picked up
 
 
 def _lookup_model(cache: dict, provider: str, model: str) -> Optional[dict]:

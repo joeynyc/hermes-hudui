@@ -72,6 +72,51 @@ def test_file_watcher_uses_native_events_by_default(monkeypatch) -> None:
     assert _force_polling() is False
 
 
+def test_logs_keep_the_parsed_model_catalog() -> None:
+    clear_cache()
+    for key in ("models_dev_cache:test", "providers:test"):
+        get_cached_or_compute(key, lambda key=key: key)
+
+    assert _invalidate_cache_for({"health", "gateway", "sudo"}) == 1  # a log was written
+    assert [entry["key"] for entry in get_cache_stats()["entries"]] == ["models_dev_cache:test"]
+
+    assert _invalidate_cache_for({"model-info", "health"}) == 1  # the catalog was written
+
+
+def test_heartbeats_of_a_running_gateway_are_not_announced(monkeypatch, tmp_path: Path) -> None:
+    heartbeats = {
+        tmp_path / "state/gateway.heartbeat",
+        tmp_path / "cron/ticker_heartbeat",
+        tmp_path / "cron/ticker_last_success",
+    }
+    real_changes = {tmp_path / "gateway_state.json", tmp_path / "cron/jobs.json"}
+    for folder in ("state", "cron"):
+        (tmp_path / folder).mkdir()
+
+    seen: set[Path] = set()
+    monkeypatch.setattr(
+        "backend.file_watcher._detect_change_type",
+        lambda path: seen.add(path) or [],
+    )
+    watcher = FileWatcherService(str(tmp_path))
+    thread = threading.Thread(target=watcher._run_sync_watcher, daemon=True)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not real_changes <= seen and time.monotonic() < deadline:
+            # Hermes writes a hidden file first and renames it
+            for file in (*heartbeats, *real_changes):
+                temporary = file.with_name(".hb_new.tmp")
+                temporary.write_text(str(time.monotonic()))
+                temporary.replace(file)
+            time.sleep(0.2)
+    finally:
+        watcher._stop_event.set()
+        thread.join(timeout=10)
+    assert real_changes <= seen
+    assert not heartbeats & seen
+
+
 def test_file_watcher_polling_can_be_enabled(monkeypatch) -> None:
     for value in ("1", "true", "YES", "on"):
         monkeypatch.setenv("HERMES_HUD_FORCE_POLLING", value)

@@ -55,7 +55,7 @@ CACHE_PREFIXES_BY_DATA_TYPE = {
     "config": {"profiles", "providers", "gateway", "model_info"},
     "profiles": {"profiles", "providers", "gateway", "model_info"},
     "skills": {"skills"},
-    "health": {"providers", "gateway", "model_info", "models_dev_cache"},
+    "health": {"providers", "gateway", "model_info"},
     "model-info": {"model_info", "models_dev_cache", "providers"},
     "providers": {"providers", "model_info", "models_dev_cache"},
     "gateway": {"gateway"},
@@ -123,6 +123,10 @@ def _should_ignore(path: Path) -> bool:
         ".lock",
         "__pycache__",
         ".pyc",
+        # Rewritten every 30 to 60 seconds while Hermes runs; the HUD reads none of them
+        "gateway.heartbeat",
+        "ticker_heartbeat",
+        "ticker_last_success",
     )
     if any(name.endswith(p) or p in name for p in ignore_patterns):
         return True

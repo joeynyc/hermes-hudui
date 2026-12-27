@@ -1,9 +1,12 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from backend.cache import clear_cache
+from backend.cache import clear_cache, clear_cache_prefixes
+from backend.collectors.model_analytics import collect_model_analytics
+from backend.collectors.model_info import _read_models_cache, collect_model_info
 from backend.collectors.providers import collect_providers
 
 
@@ -123,3 +126,46 @@ def test_providers_recognize_xai_oauth_config_via_xai_api_key(tmp_path: Path, mo
 
     assert state.config_provider == "xai-oauth"
     assert not any("No available key" in warning for warning in state.warnings)
+
+
+def test_providers_and_model_info_parse_the_model_catalog_once(tmp_path: Path, monkeypatch) -> None:
+    clear_cache()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic")
+    _write_config(tmp_path, "anthropic", "claude-new")
+    catalog = tmp_path / "models_dev_cache.json"
+    old = json.dumps({"anthropic": {"models": {"claude-old": {"tool_call": True, "limit": {"context": 5}}}}})
+    catalog.write_text(old, encoding="utf-8")
+    reads: list[Path] = []
+    read_text = Path.read_text
+    monkeypatch.setattr(
+        Path, "read_text",
+        lambda path, *args, **kwargs: reads.append(path) or read_text(path, *args, **kwargs),
+    )
+
+    def warnings_and_found() -> tuple[bool, bool]:
+        clear_cache_prefixes({"providers", "model_info"})  # as a log write does
+        collect_model_analytics(str(tmp_path))
+        return bool(collect_providers(str(tmp_path)).warnings), collect_model_info(str(tmp_path)).found
+
+    assert warnings_and_found() == (True, False)
+    assert warnings_and_found() == (True, False)
+    assert reads.count(catalog) == 1
+    assert _read_models_cache(tmp_path) == json.loads(old)  # no reader changed the shared result
+
+    # Hermes writes a new file and renames it. Here it is as long as the old one.
+    replacement = tmp_path / "new.tmp"
+    replacement.write_text(old.replace("claude-old", "claude-new"), encoding="utf-8")
+    replacement.replace(catalog)
+    assert warnings_and_found() == (False, True)
+
+
+def test_a_model_catalog_that_could_not_be_read_is_tried_again(tmp_path: Path) -> None:
+    clear_cache()
+    catalog = tmp_path / "models_dev_cache.json"
+    catalog.write_text('{"anthropic": ', encoding="utf-8")
+    os.utime(catalog, (1_700_000_000, 1_700_000_000))
+    assert _read_models_cache(tmp_path) == {}
+
+    catalog.write_text('{"anthropic": {}}', encoding="utf-8")
+    os.utime(catalog, (1_700_000_000, 1_700_000_000))
+    assert _read_models_cache(tmp_path) == {"anthropic": {}}

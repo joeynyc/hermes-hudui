@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..cache import get_cached_or_compute
+from .model_info import _read_models_cache
 from .models import ProviderAuth, ProvidersState
 from .utils import default_hermes_dir, load_yaml, parse_timestamp
 
@@ -115,17 +116,6 @@ def _available_key_names(hermes_path: Path) -> set[str]:
 def _provider_has_key(provider: str, available_keys: set[str]) -> bool:
     aliases = _PROVIDER_KEYS.get(provider.lower(), ())
     return any(key in available_keys for key in aliases)
-
-
-def _read_models_cache(hermes_path: Path) -> dict:
-    path = hermes_path / "models_dev_cache.json"
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
 
 
 def _find_model_metadata(cache: dict, provider: str, model: str) -> tuple[Optional[str], Optional[dict]]:
