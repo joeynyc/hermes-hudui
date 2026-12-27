@@ -2,7 +2,7 @@ import { useEffect, useRef, useCallback, useState } from 'react'
 import { mutate } from 'swr'
 
 interface WebSocketMessage {
-  type: 'data_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
+  type: 'data_changed' | 'sessions_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
   data_types?: string[]
   data_type?: string
   keys?: string[]
@@ -40,6 +40,57 @@ function catchUp() {
   const paths = [...missedPaths]
   missedPaths.clear()
   mutate((key) => typeof key === 'string' && paths.some((path) => key.startsWith(path)))
+}
+
+// How long a request may hold up the next refetch of the session list
+const SESSIONS_MAX_WAIT_MS = 20_000
+// A file change refetches the dashboard as well, as often as every 5 seconds while
+// an agent works. Session changes only add to that when it has been quiet.
+const OVERVIEW_MIN_REFRESH_MS = 10_000
+const OVERVIEW = '/api/dashboard/overview'
+
+let refreshingSessions = false
+let sessionsChangedAgain = false
+let overviewTimer: ReturnType<typeof setTimeout> | undefined
+let overviewRefreshedAt = 0
+
+function noteDashboardRefresh() {
+  clearTimeout(overviewTimer)
+  overviewTimer = undefined
+  overviewRefreshedAt = Date.now()
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// The session list and an open transcript, but not search results
+const isSessionKey = (key: unknown) =>
+  typeof key === 'string' && /^\/api\/sessions(\?|$|\/[^/]+\/messages)/.test(key)
+
+// Sessions or messages changed. One round at a time, and a pause as long as the
+// round took, so that a busy agent does not fill up a slow connection.
+async function refreshSessions() {
+  if (document.visibilityState === 'hidden') {
+    missedPaths.add('/api/sessions')
+    missedPaths.add(OVERVIEW)
+    return
+  }
+
+  overviewTimer ??= setTimeout(() => {
+    noteDashboardRefresh()
+    if (document.visibilityState === 'hidden') missedPaths.add(OVERVIEW)
+    else mutate(OVERVIEW)
+  }, Math.max(0, overviewRefreshedAt + OVERVIEW_MIN_REFRESH_MS - Date.now()))
+
+  sessionsChangedAgain = true
+  if (refreshingSessions) return
+  refreshingSessions = true
+  while (sessionsChangedAgain) {
+    sessionsChangedAgain = false
+    const started = Date.now()
+    await Promise.race([mutate(isSessionKey), sleep(SESSIONS_MAX_WAIT_MS)])
+    await sleep(Date.now() - started)
+  }
+  refreshingSessions = false
 }
 
 export function useWebSocket(): UseWebSocketReturn {
@@ -106,19 +157,24 @@ export function useWebSocket(): UseWebSocketReturn {
           return
         }
         const data: WebSocketMessage = JSON.parse(event.data)
+        if (data.type === 'sessions_changed') {
+          void refreshSessions()
+          return
+        }
         setLastMessage(data)
 
         // Handle data change notifications
         if (data.type === 'data_changed') {
           const changedTypes = data.data_types || (data.data_type ? [data.data_type] : [])
           if (!changedTypes.length) return
+          noteDashboardRefresh()
 
           // Map data types to API paths and trigger SWR revalidation
           const typeToPath: Record<string, string> = {
             sessions: '/sessions',
             skills: '/skills',
-            memory: '/state',
-            user: '/state',
+            memory: '/memory',
+            user: '/memory',
             patterns: '/patterns',
             profiles: '/profiles',
             cron: '/cron',
@@ -130,12 +186,18 @@ export function useWebSocket(): UseWebSocketReturn {
             gateway: '/gateway',
             plugins: '/plugins',
             'model-info': '/model-info',
+            providers: '/providers',
+            // Not `sudo`: every log line sends that, and /sudo searches all messages
+            'sudo-config': '/sudo',
           }
+          // Panels besides Profiles and Health that show values from config.yaml
+          const configTypes = ['providers', 'model-info', 'gateway', 'sudo-config']
+          const affectedTypes = changedTypes.includes('config') ? [...changedTypes, ...configTypes] : changedTypes
 
           const healthTypes = new Set(['health', 'config', 'gateway', 'plugins', 'model-info'])
 
           // Silently revalidate matching SWR keys (keep stale data, update in background)
-          changedTypes.forEach((dataType) => {
+          affectedTypes.forEach((dataType) => {
             if (healthTypes.has(dataType)) {
               revalidateHealth()
             }

@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.chat.streamer import ChatStreamer
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -113,7 +115,7 @@ def test_send_message_resumes_captured_hermes_session(monkeypatch):
         return processes.pop(0)
 
     monkeypatch.setattr("backend.chat.engine.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
     collect_events(engine.send_message(session.id, "again"))
@@ -134,7 +136,7 @@ def test_completed_stream_is_removed_from_composer_state(monkeypatch):
             stderr_lines=[b"session_id: hermes-clean\n"],
         ),
     )
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
 
@@ -349,6 +351,8 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
     import backend.api.chat as chat_api
 
     class FinishedStreamer:
+        last_row = None
+
         def iter_events(self):
             return iter(())
 
@@ -390,6 +394,8 @@ def test_completed_sse_response_does_not_cancel_successful_run(monkeypatch):
 class PipeProcess(FakeProcess):
     """Silent like a thinking Hermes until it finishes or is terminated."""
 
+    hermes_session_id = "hermes-kept"
+
     def __init__(self):
         super().__init__()
         self._exited = threading.Event()
@@ -404,7 +410,7 @@ class PipeProcess(FakeProcess):
     def _stderr(self):
         self._exited.wait(timeout=5)
         if not self.terminated:
-            yield b"session_id: hermes-kept\n"
+            yield f"session_id: {self.hermes_session_id}\n".encode()
 
     def finish(self):
         self._output = [b"late ", b"answer\n"]
@@ -464,7 +470,7 @@ class DroppedStream:
             self.api.send_and_stream, self.session.id, request
         )
         gone = asyncio.Event()
-        sent = []
+        sent = self.sent = []
 
         async def receive():
             await gone.wait()
@@ -617,6 +623,136 @@ def test_stop_ends_a_dropped_run_without_waiting(monkeypatch):
         chat.api.cancel_stream(chat.session.id)
         assert chat.processes[0].terminated
         await chat.until(lambda: not chat.api._abandon_checks)
+
+    chat.run(scenario)
+
+
+class ToolChat(DroppedStream):
+    """A chat whose turns write tool calls to state.db."""
+
+    def __init__(self, monkeypatch, tmp_path):
+        super().__init__(monkeypatch)
+        self.clock = 0
+        self.db = tmp_path / "state.db"
+        _seed_state_db(self.db, [])
+        monkeypatch.setattr(
+            "backend.chat.engine.default_hermes_dir", lambda *args: str(tmp_path)
+        )
+
+    def write(self, *calls, session_id="hermes-kept"):
+        """Append one row per tool call, as Hermes does during a turn."""
+        conn = sqlite3.connect(str(self.db))
+        for call in calls:
+            self.clock += 1
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, NULL, ?)",
+                (
+                    session_id,
+                    json.dumps([{"id": call, "function": {"name": "f"}}]),
+                    self.clock,
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+    async def turn(self, *calls):
+        """Run a whole turn; return the tool calls its answer carries."""
+        await self.open()
+        self.write(*calls)
+        return await self.finish()
+
+    async def finish(self):
+        self.processes[-1].finish()
+        await asyncio.wait([self.streams[-1]], timeout=2)
+        body = b"".join(m.get("body", b"") for m in self.sent).decode()
+        events = [json.loads(line[6:]) for line in body.split("\n") if '{"' in line]
+        return [e["toolCallId"] for e in events if e["type"] == "tool-input-start"]
+
+
+def test_resumed_turn_sends_only_new_tool_calls(monkeypatch, tmp_path):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        assert await chat.turn("a", "b") == ["a", "b"]
+        chat.write("unrelated", session_id="other")
+        # Some providers use the same call id again in every turn.
+        assert await chat.turn("a", "c") == ["a", "c"]
+        assert await chat.turn() == []
+        assert await chat.turn("d") == ["d"]
+
+    chat.run(scenario)
+
+
+@pytest.mark.parametrize("how", ["finished unseen", "stopped", "replaced"])
+def test_tool_calls_of_an_unseen_turn_come_with_the_next_answer(
+    monkeypatch, tmp_path, how
+):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        assert await chat.turn("a") == ["a"]
+        drop = await chat.open()
+        chat.write("missed")
+        await drop()
+        if how == "finished unseen":
+            chat.processes[-1].finish()
+            await chat.until(lambda: not chat.api._abandon_checks)
+        elif how == "stopped":
+            chat.api.cancel_stream(chat.session.id)
+        assert await chat.turn("b") == ["missed", "b"]
+        assert await chat.turn("c") == ["c"]
+
+    chat.run(scenario)
+
+
+def test_stream_stopped_while_sending_tool_calls_is_not_delivered(
+    monkeypatch, tmp_path
+):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(ChatStreamer, "emit_done", ChatStreamer.stop)
+            await chat.turn("a")
+        assert await chat.turn("b") == ["a", "b"]
+
+    chat.run(scenario)
+
+
+def test_recreated_state_db_does_not_hide_tool_calls(monkeypatch, tmp_path):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        assert await chat.turn("a", "b") == ["a", "b"]
+        await chat.open()
+        chat.db.unlink()
+        _seed_state_db(chat.db, [])
+        # Ids start over and pass the delivered one within the same turn.
+        chat.write("other", session_id="other")
+        chat.write("c", "d", "e")
+        assert await chat.finish() == ["c", "d", "e"]
+        assert await chat.turn("f") == ["f"]
+
+    chat.run(scenario)
+
+
+def test_session_that_another_client_moved_is_sent_whole(monkeypatch, tmp_path):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        await chat.open()
+        # Another client compresses the chat into a new session meanwhile, so
+        # that session has rows older than the last one of this turn.
+        chat.write("a")
+        chat.write("a", "theirs", session_id="hermes-new")
+        chat.write("b")
+        assert await chat.finish() == ["a", "b"]
+
+        monkeypatch.setattr(PipeProcess, "hermes_session_id", "hermes-new")
+        await chat.open()
+        chat.write("c", session_id="hermes-new")
+        assert await chat.finish() == ["a", "theirs", "c"]
+        assert await chat.turn() == []
 
     chat.run(scenario)
 
