@@ -150,6 +150,9 @@ export const translations = {
     // Dashboard
     'dashboard.title': 'Dashboard',
     'dashboard.collecting': 'Collecting state...',
+    'dashboard.loadFailed': 'Could not load this data.',
+    'dashboard.retry': 'Retry',
+    'dashboard.noActiveProjects': 'No active projects.',
     'dashboard.overview': 'Overview',
     'dashboard.whatIKnow': 'What I Know',
     'dashboard.whatIRemember': 'What I Remember',
@@ -736,6 +739,9 @@ export const translations = {
     // Dashboard
     'dashboard.title': '仪表盘',
     'dashboard.collecting': '正在收集状态...',
+    'dashboard.loadFailed': '数据加载失败。',
+    'dashboard.retry': '重试',
+    'dashboard.noActiveProjects': '暂无活跃项目。',
     'dashboard.overview': '概览',
     'dashboard.whatIKnow': '我所知',
     'dashboard.whatIRemember': '我所记',

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import Panel from './Panel'
-import { useChat, useChatAvailability, useChatSessions, useStreamingSessions, cancelSessionStream, loadSavedSessions, loadMessages, seedMessages, clearSessionStorage } from '../hooks/useChat'
+import { useChat, useChatAvailability, useChatSessions, useStreamingSessions, cancelSessionStream, findLostSessions } from '../hooks/useChat'
 import SessionSidebar from './chat/SessionSidebar'
 import MessageThread from './chat/MessageThread'
 import Composer from './chat/Composer'
@@ -9,7 +9,7 @@ import ChatDiagnostics from './chat/ChatDiagnostics'
 export default function ChatPanel() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const { available: chatAvailable, loading: checkingAvailability } = useChatAvailability()
-  const { sessions, loading: loadingSessions, createSession, refresh: refreshSessions } = useChatSessions()
+  const { sessions, loading: loadingSessions, createSession, restoreSessions, refresh: refreshSessions } = useChatSessions()
   const selectedSessionId = activeSessionId ?? sessions[0]?.id ?? null
   const {
     messages,
@@ -42,46 +42,22 @@ export default function ChatPanel() {
 
   const restoringRef = useRef(false)
 
-  // Re-create backend sessions for persisted sessions lost on server restart
+  // Re-create chats that the server lost, all or some of them, in a restart
   useEffect(() => {
     if (checkingAvailability || !chatAvailable || loadingSessions || restoringRef.current) return
 
-    const saved = loadSavedSessions()
+    const lost = findLostSessions(sessions)
 
-    if (sessions.length === 0 && saved.length > 0) {
-      // Backend lost sessions (server restart) — re-create and migrate messages
+    if (lost.length > 0) {
       restoringRef.current = true
-      ;(async () => {
-        try {
-          const idMap: Array<{ oldId: string; newId: string }> = []
-          for (const s of saved) {
-            const created = await createSession()
-            if (created) {
-              idMap.push({ oldId: s.id, newId: created.id })
-              // Migrate localStorage messages from old ID to new ID.
-              // seedMessages also updates a live Chat instance, in case
-              // auto-select already mounted the new session.
-              const msgs = loadMessages(s.id)
-              if (msgs.length > 0) {
-                seedMessages(created.id, msgs)
-              }
-              clearSessionStorage(s.id)
-            }
-          }
-          if (idMap.length > 0) {
-            setActiveSessionId(idMap[0].newId)
-          }
-        } finally {
-          restoringRef.current = false
-        }
-      })()
-    } else if (sessions.length === 0 && saved.length === 0) {
+      void restoreSessions(lost).finally(() => { restoringRef.current = false })
+    } else if (sessions.length === 0) {
       // Truly fresh — create initial session
       // The async callback updates state after the server creates the session.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       void handleCreateSession()
     }
-  }, [checkingAvailability, chatAvailable, sessions.length, loadingSessions, createSession, handleCreateSession])
+  }, [checkingAvailability, chatAvailable, sessions, loadingSessions, restoreSessions, handleCreateSession])
 
   useEffect(() => {
     if (!selectedSessionId) return
