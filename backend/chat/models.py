@@ -81,6 +81,9 @@ class ChatSession:
     backend_type: str = "unknown"  # 'direct', 'tmux', 'unavailable'
     # (id, timestamp) of the newest state.db row delivered to the page
     delivered_row: Optional[tuple[int, float]] = None
+    # (id, name, arguments) of the tool calls after that row which the page
+    # already got, because their turn was stopped
+    shown_tools: list[tuple[str, str, dict]] = field(default_factory=list)
 
 
 @dataclass
