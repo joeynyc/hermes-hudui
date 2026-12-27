@@ -105,19 +105,14 @@ def test_replaced_deleted_and_new_databases_are_announced(monkeypatch, tmp_path)
     _watch(monkeypatch, tmp_path, scenario)
 
 
-def test_nothing_is_checked_without_a_page(monkeypatch, tmp_path) -> None:
+def test_write_right_after_the_first_page_opened_is_announced(monkeypatch, tmp_path) -> None:
     writer = _database(tmp_path / "state.db", "wal")
 
     async def scenario(pages: _Pages) -> None:
         pages.connected = 0
-        await pages.announced()
-        with monkeypatch.context() as patch:
-            patch.setattr(file_watcher, "database_signature", pytest.fail)
-            writer.execute("INSERT INTO messages VALUES ('new')")
-            writer.commit()
-            assert await pages.announced() == 0
+        assert await pages.announced() == 0
+        # The page connects and reads, and Hermes writes, all before the next check
         pages.connected = 1
-        assert await pages.announced() == 0  # a new page has just read everything
         writer.execute("INSERT INTO messages VALUES ('new')")
         writer.commit()
         assert await pages.announced()

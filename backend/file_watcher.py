@@ -341,27 +341,29 @@ class FileWatcherService:
         """Tell open pages that sessions or messages changed.
 
         The watcher ignores state.db, which changes all the time while an agent
-        works. This only compares file times, only while a page is connected, and
-        clears no caches: a page refetches just its session list and transcript.
+        works. This only compares file times and clears no caches: a page refetches
+        just its session list and transcript. It also looks while no page is
+        connected, so that a write right after a page has loaded is not missed.
         """
         db_path = self.hermes_dir / "state.db"
-        seen = None
+        seen = database_signature(db_path)
         changed = False
         announced_at = float("-inf")
         while True:
             await asyncio.sleep(STATE_DB_CHECK_INTERVAL)
-            if not ws_manager.get_connection_count():
-                seen = None
-                continue
             # A commit becomes visible shortly after its last write to the file, so
             # announce a change one round after noticing it.
             now = time.monotonic()
-            if changed and now - announced_at >= MIN_SESSIONS_ANNOUNCE_INTERVAL:
+            if (
+                ws_manager.get_connection_count()
+                and changed
+                and now - announced_at >= MIN_SESSIONS_ANNOUNCE_INTERVAL
+            ):
                 changed = False
                 announced_at = now
                 await ws_manager.broadcast({"type": "sessions_changed"})
             signature = await asyncio.to_thread(database_signature, db_path)
-            changed = changed or (seen is not None and signature != seen)
+            changed = changed or signature != seen
             seen = signature
 
     async def _watch_loop(self) -> None:
