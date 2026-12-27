@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
 import time
 from pathlib import Path
 from typing import Callable, Generator
@@ -221,7 +220,6 @@ class FileWatcherService:
                     return False
                 with os.scandir(folder) as entries:
                     children = [Path(entry.path) for entry in entries if entry.is_dir()]
-                children = [c for c in children if not self._is_program_dir(c)]
             except OSError:
                 return True  # gone again, or not reachable for watchfiles either
             watchable = [child for child in children if scan(child, (*parents, key))]
@@ -236,26 +234,33 @@ class FileWatcherService:
     def _changes(self) -> Generator[set[tuple[Change, str]], None, None]:
         """Yield changes like ``watchfiles.watch``, but none in Hermes' own program.
 
-        watchfiles cannot leave out a folder. On Linux and when polling it visits
-        everything it watches, so there the folders with data are watched one by
-        one, next to the root without its folders.
+        watchfiles cannot leave out a folder. When polling it checks every file
+        again and again, and on Linux each folder takes one of a limited number
+        of watches. So when polling, or without enough watches, the folders with
+        data are watched one by one, next to the root without its folders.
         """
         options = {
             "stop_event": self._stop_event,
             "force_polling": _force_polling(),
             "poll_delay_ms": 2000,
         }
-        visits_all = sys.platform == "linux" or options["force_polling"]
-        if not visits_all or not any((self.hermes_dir / d).is_dir() for d in _PROGRAM_DIRS):
+        has_program = any((self.hermes_dir / name).is_dir() for name in _PROGRAM_DIRS)
+        if not has_program or not options["force_polling"]:
             paths = self._get_watch_paths()
-            yield from watch(
-                *paths,
-                watch_filter=_HermesFilter(),
-                # This hides every error at the start, not only denied folders
-                ignore_permission_denied=len(paths) > 1,
-                **options,
-            )
-            return
+            try:
+                yield from watch(
+                    *paths,
+                    watch_filter=_HermesFilter(),
+                    # This hides every error at the start, not only denied folders
+                    ignore_permission_denied=len(paths) > 1,
+                    **options,
+                )
+                return
+            except OSError as error:
+                if not has_program or "watch limit" not in str(error):
+                    raise
+                logger.warning("Too few file watches, so Hermes' own program is not watched")
+                time.sleep(1)  # watchfiles gives back the ones it got in the background
 
         # With a timeout, one thread can ask several watchers in turn. Unwanted
         # changes must not keep one from answering, so they are dropped at the end.

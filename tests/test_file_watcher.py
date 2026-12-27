@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import backend.file_watcher
 from backend.cache import clear_cache, get_cache_stats, get_cached_or_compute
 from backend.file_watcher import (
     FileWatcherService,
@@ -68,10 +69,18 @@ def test_unreadable_folders_do_not_stop_updates_from_the_others(
 
 
 @pytest.mark.parametrize("polling", ["0", "1"])
-def test_only_data_folders_are_watched_next_to_the_hermes_program(
+def test_hermes_program_is_not_watched_when_polling_or_short_of_watches(
     monkeypatch, tmp_path: Path, polling: str
 ) -> None:
     monkeypatch.setenv("HERMES_HUD_FORCE_POLLING", polling)
+    watch = backend.file_watcher.watch
+
+    def limited_watch(*paths, recursive=True, **options):
+        if polling == "0" and home in paths and recursive:
+            raise OSError("OS file watch limit reached. about [...]")
+        return watch(*paths, recursive=recursive, **options)
+
+    monkeypatch.setattr(backend.file_watcher, "watch", limited_watch)
     monkeypatch.setenv("WATCHFILES_POLL_DELAY_MS", "50")
     home = tmp_path / "home"
     program = [home / "hermes-agent/venv/lib/x.py", home / "tools/python/x.py"]
