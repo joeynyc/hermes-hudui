@@ -3,7 +3,7 @@ import { useApi } from '../hooks/useApi'
 import Panel, { CapacityBar } from './Panel'
 import { useTranslation } from '../i18n'
 
-async function memoryApi(method: string, body: Record<string, string>) {
+async function memoryApi(method: string, body: Record<string, string | boolean>) {
   const res = await fetch('/api/memory', {
     method,
     headers: { 'Content-Type': 'application/json' },
@@ -56,7 +56,7 @@ function MemoryEntry({
     setBusy(true)
     setError('')
     try {
-      await memoryApi('PUT', { target, old_text: entry.text, content: trimmed })
+      await memoryApi('PUT', { target, old_text: entry.text, content: trimmed, exact: true })
       setEditing(false)
       onEditing(false)
       onMutate()
@@ -75,7 +75,7 @@ function MemoryEntry({
     setBusy(true)
     setError('')
     try {
-      await memoryApi('DELETE', { target, old_text: entry.text })
+      await memoryApi('DELETE', { target, old_text: entry.text, exact: true })
       onMutate()
     } catch (e: any) {
       setError(e.message)

@@ -344,8 +344,11 @@ class FileWatcherService:
     async def _broadcast(self, data_types: set[str], files: list[Path]) -> None:
         for data_type in data_types:
             now = time.monotonic()
-            self._next_broadcast[data_type] = (
-                max(now, self._next_broadcast.get(data_type, now)) + MIN_BROADCAST_INTERVAL
+            # Announcements along with other data types must not add up: the next
+            # change is due one interval after this one at the latest.
+            self._next_broadcast[data_type] = min(
+                max(now, self._next_broadcast.get(data_type, now)) + MIN_BROADCAST_INTERVAL,
+                now + 2 * MIN_BROADCAST_INTERVAL,
             )
             self._held.pop(data_type, None)
         await self._handle_changes(data_types, files)
