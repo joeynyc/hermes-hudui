@@ -457,6 +457,36 @@ def _sort_diagnostics(items: list[DiagnosticStatus]) -> list[DiagnosticStatus]:
     return sorted(items, key=lambda item: (severity_rank.get(item.status, 3), item.name.lower()))
 
 
+def collect_keys(hermes_dir: str | None = None) -> list[KeyStatus]:
+    """Collect which API keys are set, from the environment and .env files."""
+    hermes_dir = default_hermes_dir(hermes_dir)
+    keys: list[KeyStatus] = []
+    dotenv_keys = _get_dotenv_keys(hermes_dir)
+
+    known_names = {key_name for key_name, _, _ in EXPECTED_KEYS}
+    for key_name, source, note in EXPECTED_KEYS:
+        present = _check_env_key(key_name, hermes_dir, dotenv_keys)
+        keys.append(KeyStatus(
+            name=key_name,
+            source=source,
+            present=present,
+            note=note if not present else "",
+        ))
+
+    # Auto-discover any additional API keys/tokens found in .env files
+    for extra_key in sorted(dotenv_keys):
+        if extra_key not in known_names:
+            if any(extra_key.endswith(suffix) for suffix in ("_API_KEY", "_TOKEN", "_SECRET")):
+                keys.append(KeyStatus(
+                    name=extra_key,
+                    source="env",
+                    present=True,
+                    note="discovered",
+                ))
+
+    return keys
+
+
 def collect_health(hermes_dir: str | None = None) -> HealthState:
     """Collect health status."""
     if hermes_dir is None:
@@ -555,29 +585,7 @@ def collect_health(hermes_dir: str | None = None) -> HealthState:
     except Exception:
         pass
 
-    # API keys
-    dotenv_keys = _get_dotenv_keys(hermes_dir)
-
-    known_names = {key_name for key_name, _, _ in EXPECTED_KEYS}
-    for key_name, source, note in EXPECTED_KEYS:
-        present = _check_env_key(key_name, hermes_dir, dotenv_keys)
-        state.keys.append(KeyStatus(
-            name=key_name,
-            source=source,
-            present=present,
-            note=note if not present else "",
-        ))
-
-    # Auto-discover any additional API keys/tokens found in .env files
-    for extra_key in sorted(dotenv_keys):
-        if extra_key not in known_names:
-            if any(extra_key.endswith(suffix) for suffix in ("_API_KEY", "_TOKEN", "_SECRET")):
-                state.keys.append(KeyStatus(
-                    name=extra_key,
-                    source="env",
-                    present=True,
-                    note="discovered",
-                ))
+    state.keys = collect_keys(hermes_dir)
 
     # Services
     state.services.append(

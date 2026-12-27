@@ -1,10 +1,14 @@
 import asyncio
+import json
 import os
+import re
+import signal
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -161,6 +165,28 @@ def test_composer_state_uses_configured_model_when_session_model_is_empty(
     )
 
     assert engine.get_composer_state(session.id).model == "gpt-5.5"
+
+
+def test_restored_session_keeps_its_id_and_never_replaces_a_live_one(monkeypatch):
+    engine = fresh_engine(monkeypatch)
+
+    restored = engine.create_session(session_id="1a2b3c4d")
+    assert (restored.id, restored.title) == ("1a2b3c4d", "Chat 1a2b3c4d")
+
+    # A second tab restoring the same chat must not reset its Hermes session.
+    restored.hermes_session_id = "hermes-kept"
+    assert engine.create_session(session_id="1a2b3c4d") is restored
+    assert engine.list_sessions() == [restored]
+
+
+@pytest.mark.parametrize("bad_id", ["", "../x", "a b", "x" * 65])
+def test_restored_session_id_must_be_plain(bad_id):
+    from pydantic import ValidationError
+
+    from backend.api.chat import CreateSessionRequest
+
+    with pytest.raises(ValidationError):
+        CreateSessionRequest(id=bad_id)
 
 
 def test_nonzero_process_without_stderr_emits_error(monkeypatch):
@@ -631,3 +657,64 @@ asyncio.run(serve())
     pid = int(result.stdout)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("on_term", ["", "trap '' TERM; "], ids=["normal", "stubborn"])
+def test_server_stop_ends_a_running_chat(tmp_path, on_term):
+    hermes = tmp_path / "hermes"
+    hermes.write_text(
+        '#!/bin/sh\n[ "$1" = --version ] && exit\n'
+        f'{on_term}echo "pid=$$"\nexec sleep 20\n'
+    )
+    hermes.chmod(0o755)
+    log = tmp_path / "server.log"
+    with log.open("w") as stderr:
+        server = subprocess.Popen(
+            [sys.executable, "-m", "backend.main", "--port", "0"],
+            cwd=ROOT,
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(tmp_path),
+                "HERMES_HOME": str(tmp_path),
+            },
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
+    pid = None
+    try:
+        while not (url := re.search(r"running on (http://\S+)", log.read_text())):
+            assert server.poll() is None, log.read_text()
+            time.sleep(0.05)
+
+        def post(path, body):
+            request = urllib.request.Request(
+                f"{url[1]}/api/chat/sessions{path}",
+                json.dumps(body).encode(),
+                {"Content-Type": "application/json"},
+            )
+            return urllib.request.urlopen(request, timeout=20)
+
+        with post("", {}) as response:
+            session_id = json.load(response)["id"]
+        message = {"role": "user", "parts": [{"type": "text", "text": "hi"}]}
+        with post(f"/{session_id}/message", {"messages": [message]}) as stream:
+            while pid is None:
+                if found := re.search(rb"pid=(\d+)", stream.readline()):
+                    pid = int(found[1])
+            server.send_signal(signal.SIGTERM)
+            rest = stream.read()
+        assert b'"finish"' not in rest, "the server let the run finish first"
+        assert b"The HUD server was stopped" in rest
+        assert rest.endswith(b"data: [DONE]\n\n")
+        server.wait(timeout=20)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        server.kill()
+        server.wait()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
