@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from backend.cache import clear_cache
 from backend.collectors.profiles import collect_profiles
 from backend.collectors.utils import default_hermes_dir, load_yaml
+from backend.yaml_edit import update_yaml
 from .serialize import to_dict
 
 router = APIRouter()
@@ -101,6 +102,42 @@ def _read_config(profile_dir: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except OSError:
         raise HTTPException(status_code=500, detail="failed to read config.yaml") from None
+
+
+def _read_config_for_update(profile_dir: Path) -> tuple[str, dict[str, Any]]:
+    """Return the text and the data of config.yaml, or refuse if it cannot be parsed."""
+    config_path = profile_dir / "config.yaml"
+    if not config_path.exists():
+        return "", {}
+    text = config_path.read_text(encoding="utf-8")
+    try:
+        config = yaml.safe_load(text)
+    except yaml.YAMLError:
+        config = False
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="config.yaml is not valid YAML. Nothing was saved; fix the file first.",
+        )
+    return text, config
+
+
+def _section(config: dict[str, Any], name: str) -> dict[str, Any]:
+    section = config.get(name)
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def _apply_changes(section: dict[str, Any], shown: dict[str, Any], edited: dict[str, Any]) -> bool:
+    """Take over the fields that differ from what the form showed. Empty ones are removed."""
+    changed = [key for key in edited if (edited[key] or None) != (shown[key] or None)]
+    for key in changed:
+        if edited[key] or edited[key] is False:
+            section[key] = edited[key]
+        else:
+            section.pop(key, None)
+    return bool(changed)
 
 
 def _read_soul(profile_dir: Path) -> str:
@@ -243,49 +280,50 @@ def update_profile_edit(profile_name: str, body: ProfileEditBody):
     profile_dir = _profile_dir(profile_name)
 
     def do_update():
-        config = _read_config(profile_dir)
+        text, old_config = _read_config_for_update(profile_dir)
+        config = dict(old_config)
         existing = _profile_edit_payload(profile_name, profile_dir)
 
-        model = _clean_model(body.model)
+        edited_model = dict.fromkeys(existing["model"]) | _clean_model(body.model)
         if existing["model"].get("default") and not body.model.default.strip():
             raise HTTPException(status_code=400, detail="model cannot be cleared")
         if existing["model"].get("provider") and not body.model.provider.strip():
             raise HTTPException(status_code=400, detail="provider cannot be cleared")
-        config["model"] = model
-        config["toolsets"] = _clean_list(body.toolsets)
 
-        display = config.get("display", {})
-        if not isinstance(display, dict):
-            display = {}
-        skin = body.skin.strip()
-        if skin:
-            display["skin"] = skin
-        else:
-            display.pop("skin", None)
-        config["display"] = display
+        model = _section(config, "model")
+        if isinstance(config.get("model"), str):
+            model = {"default": config["model"]}
+        if _apply_changes(model, existing["model"], edited_model):
+            if edited_model["default"] != existing["model"]["default"]:
+                model.pop("model", None)  # older name of "default"
+            config["model"] = model
 
-        compression = config.get("compression", {})
-        if not isinstance(compression, dict):
-            compression = {}
-        compression["enabled"] = body.compression.enabled
-        summary_provider = body.compression.summary_provider.strip()
-        summary_model = body.compression.summary_model.strip()
-        if summary_provider:
-            compression["summary_provider"] = summary_provider
-        else:
-            compression.pop("summary_provider", None)
-        if summary_model:
-            compression["summary_model"] = summary_model
-        else:
-            compression.pop("summary_model", None)
-        config["compression"] = compression
+        toolsets = _clean_list(body.toolsets)
+        if toolsets != _clean_list(existing["toolsets"]):
+            config["toolsets"] = toolsets
 
-        yaml_text = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-        _atomic_write(profile_dir / "config.yaml", yaml_text)
-        soul = body.soul
-        if soul and not soul.endswith("\n"):
-            soul += "\n"
-        _atomic_write(profile_dir / "SOUL.md", soul)
+        display = _section(config, "display")
+        if _apply_changes(display, {"skin": existing["skin"]}, {"skin": body.skin.strip()}):
+            config["display"] = display
+
+        compression = _section(config, "compression")
+        edited_compression = {
+            "enabled": body.compression.enabled,
+            "summary_provider": body.compression.summary_provider.strip(),
+            "summary_model": body.compression.summary_model.strip(),
+        }
+        if _apply_changes(compression, existing["compression"], edited_compression):
+            config["compression"] = compression
+
+        if config != old_config:
+            _atomic_write(
+                profile_dir / "config.yaml", update_yaml(text, old_config, config)
+            )
+        if body.soul != existing["soul"]:
+            soul = body.soul
+            if soul and not soul.endswith("\n"):
+                soul += "\n"
+            _atomic_write(profile_dir / "SOUL.md", soul)
         clear_cache()
         return _profile_edit_payload(profile_name, profile_dir)
 
