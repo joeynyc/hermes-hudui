@@ -211,7 +211,10 @@ def send_and_stream(
         for event in streamer.iter_events():
             yield streamer.to_sse(event)
             if event.type == "tool-input-available":
-                session.shown_tools.append(event.data["toolCallId"])
+                call = event.data
+                session.shown_tools.append(
+                    (call["toolCallId"], call["toolName"], call["input"])
+                )
         # Not reached if the client left early, and a stopped stream ends without
         # sending everything. What is missing then comes with the next answer.
         if streamer.last_row and not streamer._stopped.is_set():

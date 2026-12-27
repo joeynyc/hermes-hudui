@@ -42,7 +42,7 @@ def _emit_tool_events(
     delivered_row: tuple[int, float] | None = None,
     live: LiveTools | None = None,
     shown_tools: frozenset[str] = frozenset(),
-    earlier_tools: tuple[str, ...] = (),
+    earlier_tools: tuple[tuple[str, str, dict], ...] = (),
 ) -> None:
     """Emit the hermes session's tool calls and reasoning after ``delivered_row``.
 
@@ -52,8 +52,8 @@ def _emit_tool_events(
 
     Rows that ``live`` has already shown and calls whose id is in ``shown_tools``
     are left out. So are ``earlier_tools``, the calls of a stopped turn that the
-    page has, with the reasoning that led to them. Each of those hides one call
-    only, as some providers use the same ids again in every turn.
+    page has, with the reasoning that led to them. Some providers use the same ids
+    again in every turn, so each of those hides one call only, and only the same.
     """
     earlier = list(earlier_tools)
     row_id, timestamp = delivered_row or (None, None)
@@ -96,8 +96,8 @@ def _emit_tool_events(
             calls = []
         new_calls = []
         for call in calls:
-            if call[0] in earlier:
-                earlier.remove(call[0])
+            if call in earlier:
+                earlier.remove(call)
             else:
                 new_calls.append(call)
 
@@ -550,7 +550,7 @@ class ChatEngine:
         content: str,
         streamer: ChatStreamer,
         run_id: str,
-        earlier_tools: tuple[str, ...],
+        earlier_tools: tuple[tuple[str, str, dict], ...],
     ) -> bool:
         """Run a message over the open gateway connection instead of a new process.
 
