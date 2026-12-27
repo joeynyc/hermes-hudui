@@ -75,6 +75,9 @@ def _invalidate_cache_for(data_types: set[str]) -> int:
     return clear_cache_prefixes(prefixes)
 
 
+MIN_BROADCAST_INTERVAL = 5.0  # seconds, per data type
+
+
 def _force_polling() -> bool:
     """Use polling only when explicitly requested for a network/shared filesystem."""
     value = os.environ.get("HERMES_HUD_FORCE_POLLING", "")
@@ -109,6 +112,17 @@ def _detect_change_type(path: Path) -> list[str]:
 _STATE_DB_NAMES = frozenset(
     {"state.db", "state.db-wal", "state.db-shm", "state.db-journal"}
 )
+
+
+def _is_kept(path: Path, data_types: list[str]) -> bool:
+    """Whether a change is announced late rather than not at all when throttled.
+
+    Not for logs and other files that running agents write all the time: the
+    next write announces them, and more broadcasts would mean more refetches.
+    """
+    return path.name in FILE_PATTERNS or data_types in (
+        DIR_PATTERNS[name] for name in ("skills", "memories", "cron", "plugins")
+    )
 
 
 def _should_ignore(path: Path) -> bool:
@@ -176,6 +190,10 @@ class FileWatcherService:
         self._state_db_task: asyncio.Task | None = None
         self._on_change: Callable[[list[str], Path], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._next_broadcast: dict[str, float] = {}
+        # Changes made too soon after a broadcast: data type -> a changed file
+        self._held: dict[str, Path] = {}
+        self._held_task: asyncio.Task | None = None
 
     def on_change(self, callback: Callable[[list[str], Path], None]) -> None:
         """Set callback for change events.
@@ -205,6 +223,8 @@ class FileWatcherService:
             return
 
         self._stop_event.set()
+        if self._held_task:
+            self._held_task.cancel()
         self._task.cancel()
         self._state_db_task.cancel()
         try:
@@ -247,25 +267,6 @@ class FileWatcherService:
 
     def _run_sync_watcher(self) -> None:
         """Synchronous watcher to run in background thread."""
-        import time
-
-        # Track last broadcast time per data type (throttle: max 1 broadcast per 5 seconds per type)
-        last_broadcast: dict[str, float] = {}
-        MIN_BROADCAST_INTERVAL = 5.0  # seconds
-
-        def should_broadcast(data_types: set[str]) -> bool:
-            now = time.time()
-            for dt in data_types:
-                last = last_broadcast.get(dt, 0)
-                if now - last >= MIN_BROADCAST_INTERVAL:
-                    return True
-            return False
-
-        def update_last_broadcast(data_types: set[str]) -> None:
-            now = time.time()
-            for dt in data_types:
-                last_broadcast[dt] = now
-
         try:
             watch_paths = [str(p) for p in self._get_watch_paths()]
 
@@ -286,6 +287,7 @@ class FileWatcherService:
                 # Process changes
                 data_types_changed: set[str] = set()
                 changed_files: list[Path] = []
+                kept: dict[str, Path] = {}
 
                 for change_type, path_str in changes:
                     path = Path(path_str)
@@ -296,20 +298,60 @@ class FileWatcherService:
                     data_types = _detect_change_type(path)
                     data_types_changed.update(data_types)
                     changed_files.append(path)
+                    if _is_kept(path, data_types):
+                        kept.update(dict.fromkeys(data_types, path))
                     logger.debug(f"Detected {change_type.name}: {path} -> {data_types}")
 
-                # Only broadcast if enough time has passed (throttle)
-                if data_types_changed and should_broadcast(data_types_changed):
-                    update_last_broadcast(data_types_changed)
-                    # Schedule broadcast in main event loop
-                    if self._loop and self._loop.is_running():
-                        asyncio.run_coroutine_threadsafe(
-                            self._handle_changes(data_types_changed, changed_files),
-                            self._loop,
-                        )
+                # Schedule broadcast in main event loop
+                if data_types_changed and self._loop and self._loop.is_running():
+                    asyncio.run_coroutine_threadsafe(
+                        self._throttle(data_types_changed, changed_files, kept),
+                        self._loop,
+                    )
 
         except Exception:
             logger.exception("File watcher error")
+
+    def _remaining(self, data_type: str) -> float:
+        """Seconds until this data type may be broadcast again."""
+        return self._next_broadcast.get(data_type, float("-inf")) - time.monotonic()
+
+    async def _throttle(
+        self, data_types: set[str], files: list[Path], kept: dict[str, Path]
+    ) -> None:
+        """Broadcast at once, or hold ``kept`` until the throttle allows it."""
+        if any(self._remaining(dt) <= 0 for dt in data_types):
+            await self._broadcast(data_types, files)
+            return
+        # One early follow-up; it uses up the next interval, so the rate stays.
+        if any(self._remaining(dt) <= MIN_BROADCAST_INTERVAL for dt in kept):
+            await self._broadcast(set(kept), files)
+            return
+        self._held.update(kept)
+        if self._held and (self._held_task is None or self._held_task.done()):
+            self._held_task = asyncio.create_task(self._broadcast_held())
+
+    async def _broadcast_held(self) -> None:
+        while self._held:
+            await asyncio.sleep(min(map(self._remaining, self._held)) - MIN_BROADCAST_INTERVAL)
+            due = {
+                dt: path for dt, path in self._held.items()
+                if self._remaining(dt) <= MIN_BROADCAST_INTERVAL
+            }
+            if due:
+                await self._broadcast(set(due), list(dict.fromkeys(due.values())))
+
+    async def _broadcast(self, data_types: set[str], files: list[Path]) -> None:
+        for data_type in data_types:
+            now = time.monotonic()
+            # Announcements along with other data types must not add up: the next
+            # change is due one interval after this one at the latest.
+            self._next_broadcast[data_type] = min(
+                max(now, self._next_broadcast.get(data_type, now)) + MIN_BROADCAST_INTERVAL,
+                now + 2 * MIN_BROADCAST_INTERVAL,
+            )
+            self._held.pop(data_type, None)
+        await self._handle_changes(data_types, files)
 
     async def _handle_changes(
         self, data_types_changed: set[str], changed_files: list[Path]
