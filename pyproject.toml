@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
-    {name = "Joey Rodriguez"},
+    {name = "joeynyc"},
 ]
 keywords = ["ai", "agent", "dashboard", "webui", "hermes"]
 dependencies = [
