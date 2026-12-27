@@ -40,6 +40,7 @@ _WARNING_RE = re.compile(r"^⚠")
 _STREAM_JSON_SINCE = (0, 21, 4)
 _STREAM_JSON_BEFORE = (0, 22, 1)
 _VERSION_RE = re.compile(r"Hermes Agent v(\d+)\.(\d+)\.(\d+)")
+_INSTALL_DIR_RE = re.compile(r"^Install directory: (.+)$", re.MULTILINE)
 
 
 def _supports_stream_json(version_output: str) -> bool:
@@ -47,6 +48,37 @@ def _supports_stream_json(version_output: str) -> bool:
     m = _VERSION_RE.search(version_output)
     return bool(m) and (
         _STREAM_JSON_SINCE <= tuple(map(int, m.groups())) < _STREAM_JSON_BEFORE
+    )
+
+
+def _installed_code(launcher: str, version_output: str) -> tuple | None:
+    """Identify the code that ``launcher`` runs, or return None if that is unclear.
+
+    An upgrade often leaves the launcher as it is, so this also looks at the
+    program in the install directory that ``hermes --version`` reports.
+    """
+    m = _INSTALL_DIR_RE.search(version_output)
+    if not m:
+        return None
+    root = Path(m.group(1).strip())
+    try:
+        # From 0.22.1 on. An unfinished upgrade can still report the old version.
+        if (root / "hermes_cli" / "gateway_chat.py").exists():
+            return None
+        target = Path(launcher).resolve(strict=True)
+        with target.open("rb") as file:
+            names_root = os.fsencode(root) in file.read(65536)
+        venv = target.parent.parent
+        in_venv = (venv / "pyvenv.cfg").is_file() and root.is_relative_to(venv)
+        # Otherwise this may be a version manager's shim, which can switch to
+        # another directory without any change here.
+        if not (names_root or in_venv or target.is_relative_to(root)):
+            return None
+        stats = [target.stat(), (root / "hermes_cli" / "main.py").stat()]
+    except (OSError, ValueError):
+        return None
+    return target, *(
+        (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats
     )
 
 
@@ -245,6 +277,8 @@ class ChatEngine:
         self._initialized = True
         self._hermes_path = shutil.which("hermes")
         self._stream_json = False
+        self._version_output = ""
+        self._streaming_code: tuple | None = None
         self._cli_available = self._check_cli()
 
     def _check_cli(self) -> bool:
@@ -255,12 +289,24 @@ class ChatEngine:
             result = subprocess.run(
                 [self._hermes_path, "--version"], capture_output=True, timeout=5
             )
-            self._stream_json = _supports_stream_json(
-                result.stdout.decode("utf-8", errors="replace")
-            )
+            self._version_output = result.stdout.decode("utf-8", errors="replace")
+            if _supports_stream_json(self._version_output):
+                self._streaming_code = _installed_code(
+                    self._hermes_path, self._version_output
+                )
+                self._stream_json = self._streaming_code is not None
             return result.returncode == 0
         except Exception:
             return False
+
+    def _can_stream_json(self) -> bool:
+        """Whether Hermes is still the installation whose version was checked."""
+        if self._stream_json and self._streaming_code != _installed_code(
+            self._hermes_path, self._version_output
+        ):
+            # Upgraded, and maybe not finished yet: use plain -Q until a restart.
+            self._stream_json = False
+        return self._stream_json
 
     def is_available(self) -> bool:
         """Check if chat is available."""
@@ -426,7 +472,7 @@ class ChatEngine:
             cmd.extend(["--resume", session.hermes_session_id])
         # Tag as tool source so it doesn't clutter user session list
         cmd.extend(["--source", "tool"])
-        live = _LiveTurn(streamer) if self._stream_json else None
+        live = _LiveTurn(streamer) if self._can_stream_json() else None
         if live:
             cmd.extend(["--format", "stream-json"])
 

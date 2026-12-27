@@ -48,16 +48,29 @@ class FakeProcess:
         self.killed = True
 
 
-def fresh_engine(monkeypatch, version="0.21.3"):
+def install_hermes(tmp_path):
+    """A git checkout and the launcher its installer writes to ~/.local/bin."""
+    root = tmp_path / "hermes-agent"
+    (root / "hermes_cli").mkdir(parents=True)
+    (root / "hermes_cli" / "main.py").write_text("# one\n")
+    launcher = tmp_path / "hermes"
+    launcher.write_text(f'#!/bin/sh\nexec "{root}/venv/bin/python" "{root}/hermes" "$@"\n')
+    return launcher, root
+
+
+def fresh_engine(monkeypatch, version="0.21.3", install=("/usr/bin/hermes", "")):
     import backend.chat.engine as engine_module
 
+    launcher, root = install
     engine_module.ChatEngine._instance = None
-    monkeypatch.setattr(engine_module.shutil, "which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(launcher))
     monkeypatch.setattr(
         engine_module.subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
-            returncode=0, stdout=f"Hermes Agent v{version} (2026.9.14)\n".encode()
+            returncode=0,
+            stdout=f"Hermes Agent v{version} (2026.9.14)\n"
+            f"Install directory: {root}\nInstall method: git\n".encode(),
         ),
     )
     return engine_module.ChatEngine()
@@ -666,7 +679,8 @@ def run_live_turn(monkeypatch, tmp_path, steps, stderr=(), returncode=0):
 
     A step is an event, raw output bytes, or a function run at that moment.
     """
-    engine = fresh_engine(monkeypatch, version="0.21.4")
+    install = install_hermes(tmp_path)
+    engine = fresh_engine(monkeypatch, version="0.21.4", install=install)
     monkeypatch.setattr(
         "backend.chat.engine.default_hermes_dir", lambda *args: str(tmp_path)
     )
@@ -894,6 +908,7 @@ LIVE_CLI = """#!{python}
 import json, os, sqlite3, sys, time
 if "--version" in sys.argv:
     print("Hermes Agent v0.22.0 (2026.10.14)")
+    print("Install directory: {home}")
     sys.exit()
 session = "20261014_120000_abcdef"
 call = {{"command": "sleep 8; date ."}}
@@ -923,6 +938,8 @@ def test_tool_card_appears_while_the_tool_runs(monkeypatch, tmp_path):
     hermes = tmp_path / "hermes"
     hermes.write_text(LIVE_CLI.format(python=sys.executable, home=tmp_path))
     hermes.chmod(0o755)
+    (tmp_path / "hermes_cli").mkdir()
+    (tmp_path / "hermes_cli" / "main.py").touch()
     _seed_state_db(tmp_path / "state.db", [])
     monkeypatch.setattr(engine_module.ChatEngine, "_instance", None)
     monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(hermes))
@@ -984,11 +1001,72 @@ def test_failed_live_turn_reports_the_error(
      ("0.22.1", False), ("1.0.2", False), ("git.abc1234", False)],
 )
 def test_streaming_is_only_requested_from_a_cli_that_can_stop_it(
-    monkeypatch, version, streams
+    monkeypatch, tmp_path, version, streams
 ):
-    engine = fresh_engine(monkeypatch, version=version)
+    install = install_hermes(tmp_path)
+    engine = fresh_engine(monkeypatch, version=version, install=install)
     assert engine.is_available()
-    assert engine._stream_json is streams
+    assert engine._can_stream_json() is streams
+
+
+def _replace(path, text):
+    """Swap in a new file with the same size and times, as an installer may."""
+    before = path.stat()
+    new = path.with_name("new")
+    new.write_text(text)
+    os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(new, path)
+
+
+@pytest.mark.parametrize("change", ["code", "launcher", "link", "unfinished", "removed"])
+def test_first_message_after_an_upgrade_is_not_streamed(monkeypatch, tmp_path, change):
+    launcher, root = install_hermes(tmp_path)
+    code = root / "hermes_cli"
+    link = tmp_path / "bin"
+    link.symlink_to(launcher)
+    engine = fresh_engine(monkeypatch, version="0.22.0", install=(link, root))
+    commands = []
+
+    def popen(cmd, **_kwargs):
+        commands.append(cmd)
+        return FakeProcess()
+
+    monkeypatch.setattr("backend.chat.engine.subprocess.Popen", popen)
+    session = engine.create_session()
+    collect_events(engine.send_message(session.id, "before"))
+
+    if change == "code":
+        _replace(code / "main.py", "# two\n")
+    elif change == "launcher":
+        _replace(launcher, launcher.read_text())
+    elif change == "link":  # the old version stays on disk, as with Nix
+        other, _ = install_hermes(tmp_path / "v2")
+        link.unlink()
+        link.symlink_to(other)
+    elif change == "unfinished":
+        (code / "gateway_chat.py").touch()
+    else:
+        (code / "main.py").unlink()
+    collect_events(engine.send_message(session.id, "after"))
+
+    assert "--format" in commands[0]
+    assert "--format" not in commands[1]
+
+
+@pytest.mark.parametrize("unclear", ["shim", "no directory", "newer code"])
+def test_plain_output_is_used_when_an_upgrade_could_go_unnoticed(
+    monkeypatch, tmp_path, unclear
+):
+    launcher, root = install_hermes(tmp_path)
+    if unclear == "shim":  # it may run another directory tomorrow
+        launcher.write_text('#!/bin/sh\nexec version-manager exec hermes "$@"\n')
+    elif unclear == "no directory":
+        root = ""
+    else:
+        (root / "hermes_cli" / "gateway_chat.py").touch()
+    engine = fresh_engine(monkeypatch, version="0.22.0", install=(launcher, root))
+    assert engine.is_available()
+    assert engine._can_stream_json() is False
 
 
 def test_cli_upgraded_to_one_that_cannot_be_stopped_is_not_streamed_again(
