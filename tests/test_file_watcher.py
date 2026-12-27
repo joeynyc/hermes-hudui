@@ -1,4 +1,9 @@
+import os
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 from backend.cache import clear_cache, get_cache_stats, get_cached_or_compute
 from backend.file_watcher import (
@@ -23,6 +28,43 @@ def test_file_watcher_watches_hermes_root_once(tmp_path: Path) -> None:
     watcher = FileWatcherService(str(tmp_path))
 
     assert watcher._get_watch_paths() == [tmp_path]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")
+def test_unreadable_folders_do_not_stop_updates_from_the_others(
+    monkeypatch, tmp_path: Path
+) -> None:
+    unreadable = [tmp_path / "cache/scratch/tmp1", tmp_path / "skills/private"]
+    # Enough neighbours that some come after the unreadable folders, in any order
+    files = [tmp_path / f"{parent}/dir{i}/file" for parent in
+             (".", "cache", "cache/scratch", "skills") for i in range(6)]
+    files += [tmp_path / "config.yaml", tmp_path / "cache/scratch/file"]
+    for folder in [*unreadable, *(file.parent for file in files)]:
+        folder.mkdir(parents=True, exist_ok=True)
+
+    seen: set[Path] = set()
+    monkeypatch.setattr(
+        "backend.file_watcher._detect_change_type",
+        lambda path: seen.add(path) or [],
+    )
+    watcher = FileWatcherService(str(tmp_path))
+    thread = threading.Thread(target=watcher._run_sync_watcher, daemon=True)
+    try:
+        for folder in unreadable:
+            folder.chmod(0)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while (missing := set(files) - seen) and time.monotonic() < deadline:
+            assert thread.is_alive(), "the watcher ended"
+            for file in missing:
+                file.write_text(str(time.monotonic()))
+            time.sleep(0.2)
+        assert not missing
+    finally:
+        watcher._stop_event.set()
+        thread.join(timeout=10)
+        for folder in unreadable:
+            folder.chmod(0o700)
 
 
 def test_file_watcher_uses_native_events_by_default(monkeypatch) -> None:
