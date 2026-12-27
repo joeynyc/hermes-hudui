@@ -4,19 +4,137 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
+import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from ..cache import get_cached_or_compute
+from ..cache import _cache_store, get_cached_or_compute
 from .models import DailyStats, SessionInfo, SessionsState
 from .utils import default_hermes_dir, safe_get
 
 SESSION_LIST_LIMIT = 500
 TOOL_USAGE_MESSAGE_LIMIT = 10_000
+_tool_usage_lock = threading.Lock()
+
+
+def _count_tools(tool_calls: str | bytes) -> dict[str, int]:
+    """Count the tools called by one message, ignoring malformed calls."""
+    usage: dict[str, int] = {}
+    try:
+        calls = json.loads(tool_calls)
+        if isinstance(calls, list):
+            for call in calls:
+                name = call.get("function", {}).get("name", "unknown")
+                usage[name] = usage.get(name, 0) + 1
+    except Exception:
+        pass
+    return usage
+
+
+def _read_tool_calls(conn: sqlite3.Connection, rest: str, *values) -> list[tuple]:
+    """Return (timestamp, -rowid, tool counts), which sort like the messages."""
+    # NOT INDEXED: walk the messages by id instead of through a session index
+    rows = conn.execute(
+        f"""SELECT timestamp, -rowid, tool_calls
+            FROM messages NOT INDEXED
+            WHERE tool_calls IS NOT NULL AND tool_calls != '' {rest}""",
+        values,
+    )
+    return [(timestamp, key, _count_tools(calls)) for timestamp, key, calls in rows]
+
+
+def _newest_tool_calls(conn: sqlite3.Connection, limit: int) -> list[tuple]:
+    """Read back from the newest id, or everything if ids do not follow time."""
+    lowest, unread = conn.execute(
+        "SELECT (SELECT MIN(rowid) FROM messages), (SELECT MAX(rowid) FROM messages)"
+    ).fetchone()
+    # Hermes copies old messages to new ids when it compresses a session, so read
+    # some more than needed.
+    wanted = limit + limit // 10
+    step = limit
+    rows: list[tuple] = []
+    try:
+        while len(rows) < wanted and unread >= lowest:
+            rows += _read_tool_calls(conn, "AND rowid > ? AND rowid <= ?", unread - step, unread)
+            unread -= step
+            step += step // 2
+        rows = sorted(rows, reverse=True)[:limit]
+        if unread < lowest:
+            return rows
+
+        # An unread id can still have a newer timestamp. The index finds those
+        # without reading the messages; the + keeps SQLite from using the id instead.
+        oldest = rows[-1][0]
+        if isinstance(oldest, (int, float)):
+            late = conn.execute(
+                """SELECT rowid
+                   FROM messages INDEXED BY idx_messages_session
+                   WHERE timestamp >= ? AND +rowid <= ?
+                   LIMIT ?""",
+                (oldest, unread, limit),
+            ).fetchall()
+            if len(late) < limit:
+                ids = json.dumps([row[0] for row in late])
+                rows += _read_tool_calls(
+                    conn, "AND rowid IN (SELECT value FROM json_each(?))", ids
+                )
+                return sorted(rows, reverse=True)[:limit]
+    except (sqlite3.OperationalError, TypeError):  # no index, or not only numbers
+        logger.debug("Reading all messages for tool usage", exc_info=True)
+    return _read_tool_calls(conn, "ORDER BY timestamp DESC, rowid LIMIT ?", limit)
+
+
+def _remembered_tool_calls(conn: sqlite3.Connection, db_path: str, limit: int) -> list[tuple]:
+    """Add the new messages to those of the last read; read again after other changes."""
+    # Hermes edits tool calls in place, and counts edits per session since 0.22.3.
+    # Without that count an edit would go unnoticed, so nothing is remembered.
+    if not conn.execute(
+        """SELECT 1 FROM sqlite_master
+           WHERE type = 'trigger' AND name = 'messages_transcript_revision_update'"""
+    ).fetchone():
+        return _newest_tool_calls(conn, limit)
+    # Not their sum, which stays the same if an edited session is deleted meanwhile
+    edits = conn.execute(
+        """SELECT group_concat(id || ':' || transcript_revision)
+           FROM sessions WHERE transcript_revision > 0"""
+    ).fetchone()
+    # The index that _newest_tool_calls reads too: one less to load from disk
+    index = conn.execute("PRAGMA index_info(idx_messages_session)").fetchone()
+    count = f"SELECT COUNT(*) FROM messages {'INDEXED BY idx_messages_session' if index else ''}"
+    newest = "SELECT rowid, timestamp FROM messages WHERE rowid ="
+    stat = os.stat(db_path)
+    source = (stat.st_dev, stat.st_ino, limit, edits)
+
+    key = f"tool_usage:{db_path}"
+    rows = total = None
+    entry = _cache_store.get(key)
+    if entry and entry[1][0] == source:
+        known, (_, known_total, last), _ = entry
+        if last and conn.execute(f"{newest} ?", last[:1]).fetchone() == last:
+            total = conn.execute(count).fetchone()[0]
+            added = conn.execute(
+                "SELECT COUNT(*) FROM messages NOT INDEXED WHERE rowid > ?", last[:1]
+            ).fetchone()[0]
+            if known_total + added == total:  # else messages were deleted
+                rows = known
+                if new := _read_tool_calls(conn, "AND rowid > ?", last[0]):
+                    try:
+                        rows = sorted(rows + new, reverse=True)[:limit]
+                    except TypeError:  # not only numbers among the timestamps
+                        rows = None
+    if rows is None:
+        rows = _newest_tool_calls(conn, limit)
+    if total is None:  # last, as reading the index first slows down a cold disk
+        total = conn.execute(count).fetchone()[0]
+    last = conn.execute(f"{newest} (SELECT MAX(rowid) FROM messages)").fetchone()
+    _cache_store[key] = (rows, (source, total, last), time.time())
+    return rows
 
 
 def _extract_tool_usage(
@@ -24,30 +142,23 @@ def _extract_tool_usage(
 ) -> dict[str, int]:
     """Extract recent tool usage without loading the full messages table."""
     usage: dict[str, int] = {}
+    conn = None
     try:
         conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT tool_calls
-               FROM messages
-               WHERE tool_calls IS NOT NULL AND tool_calls != ''
-               ORDER BY timestamp DESC
-               LIMIT ?""",
-            (message_limit,),
-        )
-        for (tc_json,) in cursor:
-            try:
-                calls = json.loads(tc_json)
-                if isinstance(calls, list):
-                    for call in calls:
-                        fn = call.get("function", {})
-                        name = fn.get("name", "unknown")
-                        usage[name] = usage.get(name, 0) + 1
-            except (json.JSONDecodeError, TypeError):
-                pass
-        conn.close()
+        conn.text_factory = bytes  # damaged text only spoils its own message
+        # Requests that find the database locked wait here together, not in turn
+        conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+        with _tool_usage_lock:
+            conn.execute("BEGIN")  # all reads must see the same messages
+            newest = _remembered_tool_calls(conn, db_path, message_limit)
+        for _, _, tools in newest:
+            for name, count in tools.items():
+                usage[name] = usage.get(name, 0) + count
     except Exception:
         logger.debug("Could not read tool usage from state.db", exc_info=True)
+    finally:
+        if conn:
+            conn.close()
     return usage
 
 
