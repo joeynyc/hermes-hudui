@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import Panel from './Panel'
 import { useApi } from '../hooks/useApi'
 import type { ReplayArtifact, ReplayDetail, ReplayEvent, ReplayRun, ReplayRunsResponse } from '../types/replay'
@@ -672,45 +672,60 @@ function Metric({ label, value }: { label: string; value: string }) {
   )
 }
 
-function Timeline({ events }: { events: ReplayEvent[] }) {
+const TimelineEvent = memo(function TimelineEvent({ event, open, onToggle }: {
+  event: ReplayEvent
+  open: boolean
+  onToggle: (eventId: string) => void
+}) {
+  return (
+    <div style={{ border: '1px solid var(--hud-border)' }}>
+      <button
+        onClick={() => onToggle(event.event_id)}
+        className="w-full text-left px-2 py-2 cursor-pointer"
+        style={{ background: 'transparent', color: 'var(--hud-text)' }}
+      >
+        <div className="flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: eventColor(event) }} />
+          <span className="text-[13px] flex-1 truncate">{event.title}</span>
+          <span className="text-[11px] uppercase tracking-wider shrink-0" style={{ color: 'var(--hud-text-dim)' }}>
+            {event.type}
+          </span>
+        </div>
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]" style={{ color: 'var(--hud-text-dim)' }}>
+          <span>{compactTime(event.timestamp)}</span>
+          <span>{formatDuration(event.duration_ms)}</span>
+          <span>Status: {event.status}</span>
+          <span>Redaction: {event.redacted_content ? 'redacted' : 'summary only'}</span>
+        </div>
+        <div className="mt-1 text-[12px] truncate" style={{ color: 'var(--hud-text-dim)' }}>{event.summary}</div>
+      </button>
+      {open && (
+        <pre className="px-2 pb-2 text-[12px] whitespace-pre-wrap overflow-x-auto" style={{ color: 'var(--hud-text-dim)' }}>
+          {event.redacted_content || event.raw_content || event.summary}
+        </pre>
+      )}
+    </div>
+  )
+})
+
+// memo here and above: a long run has hundreds of events, and typing in the run
+// search or opening one event must not re-render them all
+const Timeline = memo(function Timeline({ events }: { events: ReplayEvent[] }) {
   const [open, setOpen] = useState<Record<string, boolean>>({})
+  const toggle = useCallback((eventId: string) => {
+    setOpen(prev => ({ ...prev, [eventId]: !prev[eventId] }))
+  }, [])
 
   return (
     <Panel title="Timeline">
       <div className="space-y-1">
         {events.map(event => (
-          <div key={event.event_id} style={{ border: '1px solid var(--hud-border)' }}>
-            <button
-              onClick={() => setOpen(prev => ({ ...prev, [event.event_id]: !prev[event.event_id] }))}
-              className="w-full text-left px-2 py-2 cursor-pointer"
-              style={{ background: 'transparent', color: 'var(--hud-text)' }}
-            >
-              <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full shrink-0" style={{ background: eventColor(event) }} />
-                <span className="text-[13px] flex-1 truncate">{event.title}</span>
-                <span className="text-[11px] uppercase tracking-wider shrink-0" style={{ color: 'var(--hud-text-dim)' }}>
-                  {event.type}
-                </span>
-              </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]" style={{ color: 'var(--hud-text-dim)' }}>
-                <span>{compactTime(event.timestamp)}</span>
-                <span>{formatDuration(event.duration_ms)}</span>
-                <span>Status: {event.status}</span>
-                <span>Redaction: {event.redacted_content ? 'redacted' : 'summary only'}</span>
-              </div>
-              <div className="mt-1 text-[12px] truncate" style={{ color: 'var(--hud-text-dim)' }}>{event.summary}</div>
-            </button>
-            {open[event.event_id] && (
-              <pre className="px-2 pb-2 text-[12px] whitespace-pre-wrap overflow-x-auto" style={{ color: 'var(--hud-text-dim)' }}>
-                {event.redacted_content || event.raw_content || event.summary}
-              </pre>
-            )}
-          </div>
+          <TimelineEvent key={event.event_id} event={event} open={!!open[event.event_id]} onToggle={toggle} />
         ))}
       </div>
     </Panel>
   )
-}
+})
 
 function ProofArtifacts({ artifacts }: { artifacts: ReplayArtifact[] }) {
   const [filter, setFilter] = useState('all')
