@@ -81,7 +81,7 @@ def test_hermes_program_is_not_watched_when_polling_or_short_of_watches(
         return watch(*paths, recursive=recursive, **options)
 
     monkeypatch.setattr(backend.file_watcher, "watch", limited_watch)
-    monkeypatch.setenv("WATCHFILES_POLL_DELAY_MS", "50")
+    monkeypatch.setattr(backend.file_watcher, "_POLL_DELAY_MS", 200, raising=False)
     home = tmp_path / "home"
     program = [home / "hermes-agent/venv/lib/x.py", home / "tools/python/x.py"]
     for folder in ("hermes-agent/venv/lib", "tools/python", "skills/a", "cron", "logs"):

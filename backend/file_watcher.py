@@ -118,6 +118,9 @@ _PROGRAM_DIRS = frozenset(
 )
 
 
+_POLL_DELAY_MS = 2000
+
+
 def _should_ignore(path: Path) -> bool:
     """Check if file should be ignored."""
     name = path.name
@@ -242,7 +245,7 @@ class FileWatcherService:
         options = {
             "stop_event": self._stop_event,
             "force_polling": _force_polling(),
-            "poll_delay_ms": 2000,
+            "poll_delay_ms": _POLL_DELAY_MS,
         }
         has_program = any((self.hermes_dir / name).is_dir() for name in _PROGRAM_DIRS)
         if not has_program or not options["force_polling"]:
@@ -288,13 +291,19 @@ class FileWatcherService:
             }
 
         wanted = _HermesFilter()
-        root = watch(self.hermes_dir, recursive=False, **options)
+        root = watch(self.hermes_dir, recursive=False, **options | {"poll_delay_ms": 100})
         next(root, None)
         folders = [path for path in self.hermes_dir.iterdir() if path.is_dir()]
         watchers = {self.hermes_dir: watch_folders(folders)}
         while not self._stop_event.is_set():
             changes = folder_changes()
             root_changes = next(root, set())
+            if options["force_polling"] and any(wanted(*change) for change in root_changes):
+                # The root is polled more often than the folders. Wait for them, or
+                # changes made together would be announced one after the other.
+                deadline = time.monotonic() + _POLL_DELAY_MS / 1000
+                while not (changes or self._stop_event.is_set()) and time.monotonic() < deadline:
+                    changes = folder_changes()
             if changes or root_changes:
                 # The others may have changed together with these
                 changes |= folder_changes()
