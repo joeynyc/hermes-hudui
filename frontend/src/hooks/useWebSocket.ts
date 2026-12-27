@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { mutate } from 'swr'
+import { answeredAt, restartRequests } from './useApi'
 
 interface WebSocketMessage {
   type: 'data_changed' | 'cache_invalidate' | 'connected' | 'disconnected'
@@ -20,6 +21,21 @@ interface UseWebSocketReturn {
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
 const HEALTH_DEBOUNCE_MS = 750
 const HEALTH_MIN_REFRESH_MS = 3000
+
+// A connection can die without the browser noticing for minutes, for example while
+// a laptop sleeps. So ask the server for a sign of life now and then, and at once
+// when the computer wakes, the network changes or the page is shown again.
+const TICK_MS = 1000
+const HEARTBEAT_MS = 10_000
+const ANSWER_TIMEOUT_MS = 10_000
+const URGENT_TIMEOUT_MS = 2000 // longer on a slow connection
+const CONNECT_TIMEOUT_MS = 3000
+const RESTART_AFTER_MS = 2000
+const SLEPT_MS = 5000 // no tick for this long
+const MISSED_POLL_MS = 30_000
+const MAX_RETRY_MS = 3000
+// Also bounds how long a chat's page can seem gone, see _ABANDON_GRACE_S in api/chat.py
+const MAX_HIDDEN_RETRY_MS = 30_000
 
 // Paths that changed while the page was hidden, refetched once when it is shown.
 const missedPaths = new Set<string>()
@@ -48,6 +64,12 @@ export function useWebSocket(): UseWebSocketReturn {
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptsRef = useRef(0)
+  const silenceTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const loseRef = useRef<() => void>(() => {})
+  const pingSentAtRef = useRef(0)
+  const roundTripRef = useRef(0)
+  // Refetch everything on screen as soon as the server is heard again
+  const outdatedRef = useRef(false)
   const healthRefreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastHealthRefreshRef = useRef(0)
   // Reconnect calls back into `connect`; going through a ref keeps the callback
@@ -76,33 +98,78 @@ export function useWebSocket(): UseWebSocketReturn {
     }, delay)
   }, [])
 
-  useEffect(() => {
-    document.addEventListener('visibilitychange', catchUp)
-    return () => document.removeEventListener('visibilitychange', catchUp)
-  }, [])
-
   const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) return
+    if (wsRef.current) return
+    if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current)
 
     setStatus('connecting')
 
     const ws = new WebSocket(WS_URL)
     wsRef.current = ws
 
+    const heard = () => {
+      clearTimeout(silenceTimeoutRef.current)
+      silenceTimeoutRef.current = undefined
+      if (!outdatedRef.current) return
+      outdatedRef.current = false
+      missedPaths.add('/api')
+      catchUp()
+    }
+
+    // Closed, refused or silent: give up on this socket and try a new one
+    const lose = () => {
+      if (wsRef.current !== ws) return
+      wsRef.current = null
+      ws.close()
+      clearTimeout(silenceTimeoutRef.current)
+      silenceTimeoutRef.current = undefined
+      setStatus('disconnected')
+      // Changes made while the socket is down are never announced.
+      outdatedRef.current = true
+
+      // Exponential backoff reconnect
+      const longest = document.visibilityState === 'hidden' ? MAX_HIDDEN_RETRY_MS : MAX_RETRY_MS
+      const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), longest)
+      reconnectAttemptsRef.current++
+
+      reconnectTimeoutRef.current = setTimeout(() => {
+        connectRef.current()
+      }, delay)
+    }
+    loseRef.current = lose
+    pingSentAtRef.current = Date.now()
+    // Shorter if the server is known to be close, but longer with each attempt: the
+    // connection may have become slow meanwhile.
+    const patience = roundTripRef.current
+      ? Math.max(CONNECT_TIMEOUT_MS, 6 * roundTripRef.current) + 1000 * reconnectAttemptsRef.current
+      : ANSWER_TIMEOUT_MS
+    silenceTimeoutRef.current = setTimeout(lose, Math.min(patience, ANSWER_TIMEOUT_MS))
+
     ws.onopen = () => {
+      if (wsRef.current !== ws) return
       setStatus('connected')
-      // Changes made while the socket was down were never announced.
-      if (reconnectAttemptsRef.current > 0) {
-        missedPaths.add('/api')
-        catchUp()
+      if (outdatedRef.current) {
+        restartRequests()
+        // The browser may reuse a data connection that died as well. Giving up on the
+        // request closes it. Only twice, as the server can also just be slow.
+        const openedAt = Date.now()
+        for (const wait of [RESTART_AFTER_MS, 3 * RESTART_AFTER_MS]) {
+          setTimeout(() => {
+            if (wsRef.current === ws && answeredAt < openedAt) restartRequests()
+          }, Math.max(wait, 3 * roundTripRef.current))
+        }
       }
+      heard()
       reconnectAttemptsRef.current = 0
     }
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return
+      heard()
       try {
         // Handle plain text messages (like "pong") - skip them
         if (!event.data.startsWith('{')) {
+          roundTripRef.current = Math.max(1, Date.now() - pingSentAtRef.current)
           return
         }
         const data: WebSocketMessage = JSON.parse(event.data)
@@ -154,21 +221,10 @@ export function useWebSocket(): UseWebSocketReturn {
       }
     }
 
-    ws.onclose = () => {
-      setStatus('disconnected')
-      wsRef.current = null
-
-      // Exponential backoff reconnect
-      const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000)
-      reconnectAttemptsRef.current++
-
-      reconnectTimeoutRef.current = setTimeout(() => {
-        connectRef.current()
-      }, delay)
-    }
+    ws.onclose = lose
 
     ws.onerror = () => {
-      setStatus('error')
+      if (wsRef.current === ws) setStatus('error')
     }
   }, [revalidateHealth])
 
@@ -185,22 +241,71 @@ export function useWebSocket(): UseWebSocketReturn {
   useEffect(() => {
     connect()
 
-    // Heartbeat to keep connection alive
-    const heartbeat = setInterval(() => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send('ping')
+    // Ask for a sign of life and replace the socket if there is none in time
+    const check = (timeout: number) => {
+      const ws = wsRef.current
+      if (!ws) {
+        connect()
+        return
       }
-    }, 30000)
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (Date.now() - pingSentAtRef.current < timeout) return
+        loseRef.current()
+        connect()
+        return
+      }
+      ws.send('ping')
+      pingSentAtRef.current = Date.now()
+      clearTimeout(silenceTimeoutRef.current)
+      silenceTimeoutRef.current = setTimeout(loseRef.current, timeout)
+    }
+    const checkNow = () => check(Math.max(URGENT_TIMEOUT_MS, 3 * roundTripRef.current))
+
+    let tickedAt = Date.now()
+    const tick = setInterval(() => {
+      const now = Date.now()
+      const paused = now - tickedAt
+      tickedAt = now
+      if (document.visibilityState !== 'hidden' && paused >= SLEPT_MS) {
+        if (paused >= MISSED_POLL_MS) outdatedRef.current = true
+        checkNow()
+      } else if (now - pingSentAtRef.current >= HEARTBEAT_MS && !silenceTimeoutRef.current && wsRef.current) {
+        check(ANSWER_TIMEOUT_MS)
+      }
+    }, TICK_MS)
+
+    let hiddenAt = Date.now()
+    const onVisibilityChange = () => {
+      const now = Date.now()
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = now
+        return
+      }
+      tickedAt = now
+      // Polling pauses in a hidden page, so after a while everything may be old
+      if (now - hiddenAt >= MISSED_POLL_MS) outdatedRef.current = true
+      else catchUp()
+      checkNow()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('online', checkNow)
+    window.addEventListener('offline', checkNow)
 
     return () => {
-      clearInterval(heartbeat)
+      clearInterval(tick)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('online', checkNow)
+      window.removeEventListener('offline', checkNow)
+      clearTimeout(silenceTimeoutRef.current)
       if (reconnectTimeoutRef.current) {
         clearTimeout(reconnectTimeoutRef.current)
       }
       if (healthRefreshTimeoutRef.current) {
         clearTimeout(healthRefreshTimeoutRef.current)
       }
-      wsRef.current?.close()
+      const ws = wsRef.current
+      wsRef.current = null
+      ws?.close()
     }
   }, [connect])
 

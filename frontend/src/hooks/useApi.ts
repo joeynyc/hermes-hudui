@@ -1,12 +1,32 @@
 import useSWR, { mutate } from 'swr'
 
+let pending = new AbortController()
+
+/** When the server last answered a data request. */
+export let answeredAt = 0
+
+/** Ask again for all data still on its way: a dead connection may never report an error. */
+export function restartRequests() {
+  const old = pending
+  pending = new AbortController()
+  old.abort()
+}
+
 const fetcher = async (url: string) => {
-  const res = await fetch(url)
-  if (!res.ok) {
-    const text = await res.text()
-    throw new Error(`${res.status}: ${text}`)
+  for (;;) {
+    const { signal } = pending
+    try {
+      const res = await fetch(url, { signal })
+      answeredAt = Date.now()
+      if (!res.ok) {
+        const text = await res.text()
+        throw new Error(`${res.status}: ${text}`)
+      }
+      return await res.json()
+    } catch (err) {
+      if (!signal.aborted) throw err
+    }
   }
-  return res.json()
 }
 
 export function useApi<T = any>(path: string | null, refreshInterval = 30000) {
