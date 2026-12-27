@@ -74,7 +74,7 @@ async function main() {
       localStorage.setItem('hermes-hudui-lang', 'en')
     })
 
-    await page.route('**/api/dashboard', async () => {
+    await page.route('**/api/dashboard/**', async () => {
       // Leave the dashboard in its loading state until the test switches tabs.
     })
 
