@@ -110,6 +110,31 @@ async function main() {
       console.log('A silent connection was noticed and replaced, and the data refetched.')
     }
 
+    // A slow but healthy request sent after the reconnect is left alone.
+    {
+      const { page, server, tab, live } = await open()
+      server.answers = false
+      server.accepts = false
+      for (let i = 0; i < 25; i++) await page.clock.runFor(1000)
+      assert.equal(await live.count(), 0)
+      server.answers = true
+      server.accepts = true
+      while (!await live.count()) {
+        await page.clock.runFor(100)
+        await settle(page)
+      }
+      await page.clock.runFor(2500)
+      server.holdCron = true
+      await tab(/Cron$/)
+      for (let i = 0; i < 7; i++) {
+        await page.clock.runFor(1000)
+        await settle(page)
+      }
+      assert.equal(server.cronReads, 1, 'a request that takes 7 seconds is not repeated')
+      await page.close()
+      console.log('A slow answer after the reconnect was waited for.')
+    }
+
     // The laptop sleeps with the page on screen: its clock jumps and the socket is dead.
     {
       const { page, server, tab, live, text } = await open()

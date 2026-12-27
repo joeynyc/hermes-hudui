@@ -30,7 +30,8 @@ const HEARTBEAT_MS = 10_000
 const ANSWER_TIMEOUT_MS = 10_000
 const URGENT_TIMEOUT_MS = 2000 // longer on a slow connection
 const CONNECT_TIMEOUT_MS = 3000
-const RESTART_AFTER_MS = [2000, 6000, 14_000, 30_000]
+// When to look for unanswered requests after a reconnect, and how old they must be
+const RESTARTS_MS = [[2000, 1500], [6000, 3500], [14_000, 7000], [30_000, 14_000]]
 const SLEPT_MS = 5000 // no tick for this long
 const MISSED_POLL_MS = 30_000
 const MAX_RETRY_MS = 3000
@@ -203,13 +204,13 @@ export function useWebSocket(): UseWebSocketReturn {
         restartRequests()
         // The browser may reuse data connections that died as well, up to six. Giving up
         // on a request closes its connection. Look at each request on its own: SWR waits
-        // for the newest one, even if an older one for the same data was answered. The
-        // pauses grow, as the server can also just be slow.
-        const minAge = Math.max(RESTART_AFTER_MS[0], 3 * roundTripRef.current)
-        for (const wait of RESTART_AFTER_MS) {
+        // for the newest one, even if an older one for the same data was answered. New
+        // requests can get a dead connection too. The server can also just be slow, so
+        // each time a request must have waited longer.
+        for (const [wait, minAge] of RESTARTS_MS) {
           setTimeout(() => {
-            if (wsRef.current === ws) restartRequests(minAge)
-          }, Math.max(wait, minAge))
+            if (wsRef.current === ws) restartRequests(Math.max(minAge, 3 * roundTripRef.current))
+          }, wait)
         }
       }
       heard()
@@ -313,7 +314,13 @@ export function useWebSocket(): UseWebSocketReturn {
         return
       }
       if (ws.readyState === WebSocket.CONNECTING) {
-        if (Date.now() - pingSentAtRef.current < timeout) return
+        // Started before the network changed, maybe: do not wait the full time for it
+        const left = pingSentAtRef.current + Math.max(timeout, CONNECT_TIMEOUT_MS) - Date.now()
+        if (left > 0) {
+          clearTimeout(silenceTimeoutRef.current)
+          silenceTimeoutRef.current = setTimeout(loseRef.current, left)
+          return
+        }
         loseRef.current()
         connect()
         return
