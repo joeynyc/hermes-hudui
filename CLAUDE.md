@@ -77,7 +77,7 @@ FastAPI Backend (Python)
 - **`api/memory.py`** — CRUD endpoints for memory editing. Uses `fcntl.flock` + atomic writes (`tempfile.mkstemp` → `os.replace`) matching hermes-agent's `MemoryStore` locking pattern.
 - **`api/sessions.py`** — Session search (title + FTS). Filters `source != 'tool'` to exclude HUD-generated sessions.
 - **`api/chat.py`** — Chat session CRUD, SSE streaming endpoint, cancel endpoint.
-- **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message, with `--format stream-json` when the CLI supports it (0.21.4+) so text and tool cards arrive live. Captures `hermes_session_id` from stderr, reads tool calls and reasoning from `state.db` (after the turn when the CLI cannot stream).
+- **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message, with `--format stream-json` when the CLI can stream and still be stopped (0.21.4 to 0.22.0) so text and tool cards arrive live. Captures `hermes_session_id` from stderr, reads tool calls and reasoning from `state.db` (after the turn when the CLI cannot stream).
 - **`chat/streamer.py`** — SSE event emitter (`emit_token`, `emit_tool_start`, `emit_tool_end`, `emit_reasoning`, `emit_done`).
 - **`cache.py`** — Mtime-based cache invalidation (sessions 30s, skills 60s, patterns 60s, profiles 45s). Exposed by `api/cache.py` as `GET /api/cache/stats`, `POST /api/cache/clear`.
 - **`file_watcher.py`** — Watches `~/.hermes/` via `watchfiles` and maps changed paths to data types.

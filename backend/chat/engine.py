@@ -34,17 +34,20 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 # Hermes system warning lines (context compression, etc.) — not part of the model response
 _WARNING_RE = re.compile(r"^⚠")
 
-# First Hermes release whose `chat` command has `--format stream-json`
+# Hermes releases whose `chat` command has `--format stream-json` and ends the run
+# when it is terminated. From 0.22.1 on the gateway does the work, and only text
+# mode tells it to stop: a stream-json run would go on after Stop.
 _STREAM_JSON_SINCE = (0, 21, 4)
+_STREAM_JSON_BEFORE = (0, 22, 1)
 _VERSION_RE = re.compile(r"Hermes Agent v(\d+)\.(\d+)\.(\d+)")
-# Printed to stderr by Hermes 1.0 once it has opened the session, before the turn starts
-_SESSION_OPENED_RE = re.compile(r"^Session: (\S+)$")
 
 
 def _supports_stream_json(version_output: str) -> bool:
-    """Whether this ``hermes --version`` output is from a CLI that can stream JSON."""
+    """Whether this ``hermes --version`` is a CLI that can stream JSON and be stopped."""
     m = _VERSION_RE.search(version_output)
-    return bool(m) and tuple(map(int, m.groups())) >= _STREAM_JSON_SINCE
+    return bool(m) and (
+        _STREAM_JSON_SINCE <= tuple(map(int, m.groups())) < _STREAM_JSON_BEFORE
+    )
 
 
 class _LiveTurn:
@@ -60,8 +63,7 @@ class _LiveTurn:
         self.started_at = time.time()
         self.started = False  # the CLI accepted the option and sent its first event
         self.error = ""
-        self._session_id = ""
-        self._session_opened = threading.Event()
+        self.session_id = ""
         self.sent_rows: set[tuple] = set()
         self.sent_reasoning: set[str] = set()
         self._text: list[str] = []
@@ -81,27 +83,16 @@ class _LiveTurn:
             return self._add_text(str(event.get("text") or ""))
         if kind == "system":
             self.started = True
-            self.open_session(str(event.get("session_id") or ""))
-        elif kind == "tool_use":
-            # Hermes 1.0 leaves the id of the first event empty and prints it to
-            # stderr. That comes first, but another thread reads it.
-            if not self._session_opened.wait(timeout=1):
-                self._session_opened.set()  # not coming: do not wait again
-            if self._session_id:
-                _emit_tool_events(
-                    self.streamer, self._session_id, live=self, since=self.started_at
-                )
+            self.session_id = str(event.get("session_id") or "")
+        elif kind == "tool_use" and self.session_id:
+            _emit_tool_events(
+                self.streamer, self.session_id, live=self, since=self.started_at
+            )
         elif kind == "tool_result":
             self._finish_tool(event.get("tool_call_id"), event.get("name"))
         elif kind == "result":
             return self._finish(event)
         return False
-
-    def open_session(self, session_id: str) -> None:
-        """Note the session whose rows in state.db belong to this turn."""
-        if session_id:
-            self._session_id = session_id
-            self._session_opened.set()
 
     def _add_text(self, text: str) -> bool:
         if not self._in_text:
@@ -502,11 +493,8 @@ class ChatEngine:
                     for raw in process.stderr:
                         text = raw.decode("utf-8", errors="replace").rstrip("\n")
                         m = _SESSION_ID_RE.match(text.strip())
-                        opened = _SESSION_OPENED_RE.match(text.strip())
                         if m:
                             captured_session_id.append(m.group(1))
-                        elif opened and live:
-                            live.open_session(opened.group(1))
                         elif text.strip():
                             stderr_lines.append(text)
 
@@ -526,6 +514,10 @@ class ChatEngine:
                     if live:
                         if live.handle(raw_line):
                             _mark_streaming()
+                        if live.started and not live.session_id:
+                            # Upgraded since the HUD started: a gateway runs this
+                            # turn, see _STREAM_JSON_BEFORE. Use plain -Q from now on.
+                            self._stream_json = False
                         return
 
                     text = raw_line.decode("utf-8", errors="replace")
