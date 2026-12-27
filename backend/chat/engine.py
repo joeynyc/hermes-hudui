@@ -42,6 +42,7 @@ def _emit_tool_events(
     delivered_row: tuple[int, float] | None = None,
     live: LiveTools | None = None,
     shown_tools: frozenset[str] = frozenset(),
+    earlier_tools: tuple[str, ...] = (),
 ) -> None:
     """Emit the hermes session's tool calls and reasoning after ``delivered_row``.
 
@@ -50,8 +51,11 @@ def _emit_tool_events(
     over, and everything is emitted: repeating is better than losing.
 
     Rows that ``live`` has already shown and calls whose id is in ``shown_tools``
-    are left out.
+    are left out. So are ``earlier_tools``, the calls of a stopped turn that the
+    page has, with the reasoning that led to them. Each of those hides one call
+    only, as some providers use the same ids again in every turn.
     """
+    earlier = list(earlier_tools)
     row_id, timestamp = delivered_row or (None, None)
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
@@ -86,20 +90,30 @@ def _emit_tool_events(
     for row in rows:
         if live and row_key(row) in live.sent_rows:
             continue
+        try:
+            calls = list(tool_calls(row["tool_calls"])) if row["tool_calls"] else []
+        except Exception:
+            calls = []
+        new_calls = []
+        for call in calls:
+            if call[0] in earlier:
+                earlier.remove(call[0])
+            else:
+                new_calls.append(call)
+
         reasoning = row["reasoning"]
-        if reasoning and reasoning not in emitted_reasoning:
+        if (
+            reasoning
+            and reasoning not in emitted_reasoning
+            and len(new_calls) == len(calls)
+        ):
             streamer.emit_reasoning(reasoning)
             emitted_reasoning.add(reasoning)
 
-        if row["tool_calls"]:
-            try:
-                for tool_id, name, args in tool_calls(row["tool_calls"]):
-                    if tool_id in shown_tools:
-                        continue
-                    streamer.emit_tool_start(tool_id, name, args)
-                    streamer.emit_tool_end(tool_id)
-            except Exception:
-                pass
+        for tool_id, name, args in new_calls:
+            if tool_id not in shown_tools:
+                streamer.emit_tool_start(tool_id, name, args)
+                streamer.emit_tool_end(tool_id)
 
 
 def _squash(text: str) -> str:
@@ -310,6 +324,7 @@ class ChatEngine:
             previous_streamer.stop()
         if previous_process:
             self._terminate_process(previous_process)
+        earlier_tools = tuple(session.shown_tools)
 
         # Build command: hermes chat -q "message" -Q (quiet mode)
         cmd = [self._hermes_path, "chat", "-q", content, "-Q"]
@@ -346,7 +361,9 @@ class ChatEngine:
                 self._gateway
                 and not session.profile
                 and not session.model
-                and self._run_on_gateway(session, content, streamer, run_id)
+                and self._run_on_gateway(
+                    session, content, streamer, run_id, earlier_tools
+                )
             ):
                 return
             process: subprocess.Popen | None = None
@@ -487,7 +504,11 @@ class ChatEngine:
                         session_id, run_id, status="finalizing_tools"
                     )
                     _emit_tool_events(
-                        streamer, hermes_session_id, session.delivered_row, live=live_tools
+                        streamer,
+                        hermes_session_id,
+                        session.delivered_row,
+                        live=live_tools,
+                        earlier_tools=earlier_tools,
                     )
 
                 if process.returncode != 0:
@@ -524,7 +545,12 @@ class ChatEngine:
         return streamer
 
     def _run_on_gateway(
-        self, session: ChatSession, content: str, streamer: ChatStreamer, run_id: str
+        self,
+        session: ChatSession,
+        content: str,
+        streamer: ChatStreamer,
+        run_id: str,
+        earlier_tools: tuple[str, ...],
     ) -> bool:
         """Run a message over the open gateway connection instead of a new process.
 
@@ -610,6 +636,7 @@ class ChatEngine:
                     turn.session_id,
                     session.delivered_row,
                     shown_tools=frozenset(tools),
+                    earlier_tools=earlier_tools,
                 )
             if failed:
                 detail = result.get("error") or end.get("warning") or end.get("text")

@@ -713,10 +713,47 @@ def test_stream_stopped_while_sending_tool_calls_is_not_delivered(
     async def scenario():
         with monkeypatch.context() as patch:
             patch.setattr(ChatStreamer, "emit_done", ChatStreamer.stop)
-            await chat.turn("a")
-        assert await chat.turn("b") == ["a", "b"]
+            first = await chat.turn("a")  # sent or not, the stop decides
+        assert first + await chat.turn("b") == ["a", "b"]
 
     chat.run(scenario)
+
+
+def test_card_of_a_stopped_turn_does_not_come_again(monkeypatch, tmp_path):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        for calls in (["b"], ["a"]):  # "a": the same id again is a new call
+            await chat.open()
+            streamer = chat.engine._streamers[chat.session.id]
+            chat.write("a", "unseen")
+            streamer.emit_tool_start("a", "f", {})  # live, while the tool runs
+            await chat.until(lambda: b"tool-input-available" in chat.sent[-1]["body"])
+            chat.api.cancel_stream(chat.session.id)
+            assert await chat.finish() == ["a"]
+            assert await chat.turn(*calls) == ["unseen", *calls]
+        assert await chat.turn("a") == ["a"]
+
+    chat.run(scenario)
+
+
+def test_reasoning_of_a_shown_call_does_not_come_again(monkeypatch, tmp_path):
+    import backend.chat.engine as engine_module
+
+    def call(*ids):
+        return json.dumps([{"id": i, "function": {"name": "f"}} for i in ids])
+
+    _seed_state_db(
+        tmp_path / "state.db",
+        [("s", call("a"), "old thought", 1), ("s", call("b"), "new thought", 2)],
+    )
+    monkeypatch.setattr(engine_module, "default_hermes_dir", lambda *_: str(tmp_path))
+    streamer = ChatStreamer()
+    engine_module._emit_tool_events(streamer, "s", earlier_tools=("a",))
+    streamer.emit_done()
+    events = list(streamer.iter_events())
+    assert [e.data["delta"] for e in events if e.type == "reasoning-delta"] == ["new thought"]
+    assert [e.data["toolCallId"] for e in events if e.type == "tool-input-start"] == ["b"]
 
 
 def test_recreated_state_db_does_not_hide_tool_calls(monkeypatch, tmp_path):
