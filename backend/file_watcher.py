@@ -189,8 +189,35 @@ class FileWatcherService:
         logger.info("File watcher stopped")
 
     def _get_watch_paths(self) -> list[Path]:
-        """Watch the root once; watchfiles monitors descendants recursively."""
-        return [self.hermes_dir]
+        """Watch the root once; watchfiles monitors descendants recursively.
+
+        Its walk ends at the first folder it may not read, so everything after
+        that would go unwatched. If there is such a folder, also list what is
+        next to it and next to each of its parents.
+        """
+        paths = [self.hermes_dir]
+
+        def scan(folder: Path, parents: tuple[tuple[int, int], ...]) -> bool:
+            """Return whether everything below ``folder`` can be watched."""
+            try:
+                info = folder.stat()
+                key = (info.st_dev, info.st_ino)
+                # watchfiles follows a symlink loop once more, so what it finds
+                # there can end the walk too.
+                if key in parents or not os.access(folder, os.R_OK):
+                    return False
+                with os.scandir(folder) as entries:
+                    children = [Path(entry.path) for entry in entries if entry.is_dir()]
+            except OSError:
+                return True  # gone again, or not reachable for watchfiles either
+            watchable = [child for child in children if scan(child, (*parents, key))]
+            if len(watchable) == len(children):
+                return True
+            paths.extend([folder, *watchable])
+            return False
+
+        scan(self.hermes_dir, ())
+        return paths
 
     def _run_sync_watcher(self) -> None:
         """Synchronous watcher to run in background thread."""
@@ -224,6 +251,8 @@ class FileWatcherService:
                 force_polling=_force_polling(),
                 poll_delay_ms=2000,
                 watch_filter=_HermesFilter(),
+                # This hides every error at the start, not only denied folders
+                ignore_permission_denied=len(watch_paths) > 1,
             ):
                 if self._stop_event.is_set():
                     break
