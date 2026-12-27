@@ -19,11 +19,13 @@ class WebSocketManager:
     def __init__(self):
         self._connections: Set[WebSocket] = set()
         self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self.last_disconnect = 0.0  # time.monotonic() when a client last left
 
     async def connect(self, websocket: WebSocket) -> None:
         """Accept and track a new WebSocket connection."""
         await websocket.accept()
+        self._loop = asyncio.get_running_loop()
         async with self._lock:
             self._connections.add(websocket)
         logger.debug(f"WebSocket connected. Total: {len(self._connections)}")
@@ -65,6 +67,11 @@ class WebSocketManager:
                     self._connections.discard(conn)
 
         return sent_count
+
+    def broadcast_from_thread(self, message: dict) -> None:
+        """Broadcast from outside the event loop, without waiting for it."""
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.broadcast(message), self._loop)
 
     async def broadcast_data_changed(
         self, data_type: str, path: str | None = None
