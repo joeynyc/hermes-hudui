@@ -28,6 +28,8 @@ class FakeStdout:
 
 
 class FakeProcess:
+    pid = 0
+
     def __init__(self, stdout_chunks=None, stderr_lines=None, returncode=0):
         self.stdout = FakeStdout(stdout_chunks or [])
         self.stderr = iter(stderr_lines or [])
@@ -113,7 +115,7 @@ def test_send_message_resumes_captured_hermes_session(monkeypatch):
         return processes.pop(0)
 
     monkeypatch.setattr("backend.chat.engine.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
     collect_events(engine.send_message(session.id, "again"))
@@ -134,7 +136,7 @@ def test_completed_stream_is_removed_from_composer_state(monkeypatch):
             stderr_lines=[b"session_id: hermes-clean\n"],
         ),
     )
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
 
