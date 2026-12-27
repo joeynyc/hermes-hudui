@@ -257,9 +257,9 @@ class FileWatcherService:
             )
             return
 
-        # These return after 1 ms, so that one thread can ask several watchers
-        options |= {"watch_filter": None, "step": 1, "rust_timeout": 1, "yield_on_timeout": True}
-        changes: set[tuple[Change, str]] = set()
+        # With a timeout, one thread can ask several watchers in turn. Unwanted
+        # changes must not keep one from answering, so they are dropped at the end.
+        options |= {"watch_filter": None, "rust_timeout": 1, "yield_on_timeout": True}
 
         def watch_folders(folders: list[Path]) -> Generator:
             folders = [
@@ -270,21 +270,28 @@ class FileWatcherService:
             watcher = watch(
                 *paths, ignore_permission_denied=len(paths) > len(folders), **options
             )
-            changes.update(next(watcher, set()))  # nothing is watched before this
+            next(watcher, None)  # nothing is watched before this
             return watcher
 
+        def folder_changes() -> set[tuple[Change, str]]:
+            # The root's own watcher reports the folders themselves. When polling,
+            # the others would report a deleted one again and again.
+            return {
+                (change, name) for watcher in watchers.values()
+                for change, name in next(watcher, set())
+                if Path(name).parent != self.hermes_dir
+            }
+
+        wanted = _HermesFilter()
         root = watch(self.hermes_dir, recursive=False, **options)
-        changes.update(next(root, set()))
+        next(root, None)
         folders = [path for path in self.hermes_dir.iterdir() if path.is_dir()]
         watchers = {self.hermes_dir: watch_folders(folders)}
-        wanted = _HermesFilter()
-        deadline = 0.0
         while not self._stop_event.is_set():
-            # Wait for 50 ms without a change, at most 1.6 s, as watchfiles does
-            time.sleep(0.05)
-            count = len(changes)
+            changes = folder_changes()
             root_changes = next(root, set())
-            changes.update(root_changes)
+            if root_changes and not changes:
+                changes = folder_changes()  # they may have changed together
             for name in {name for change, name in root_changes if change != Change.modified}:
                 folder = Path(name)
                 watchers.pop(folder, None)
@@ -297,21 +304,8 @@ class FileWatcherService:
                 # Files that were there before the watcher
                 for parent, _, files in os.walk(folder):
                     changes.update((Change.added, os.path.join(parent, file)) for file in files)
-            for watcher in watchers.values():
-                changes.update(
-                    (change, name) for change, name in next(watcher, set())
-                    # The root's own watcher reports these. When polling, this one
-                    # would report a deleted folder again and again.
-                    if Path(name).parent != self.hermes_dir
-                )
-            if not changes:
-                continue
-            if not count:
-                deadline = time.monotonic() + 1.6
-            if len(changes) == count or time.monotonic() > deadline:
-                if batch := {change for change in changes if wanted(*change)}:
-                    yield batch
-                changes.clear()
+            if batch := {change for change in changes | root_changes if wanted(*change)}:
+                yield batch
 
     def _run_sync_watcher(self) -> None:
         """Synchronous watcher to run in background thread."""
