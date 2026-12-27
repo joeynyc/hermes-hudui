@@ -184,7 +184,7 @@ class FileWatcherService:
         try:
             await self._task
         except asyncio.CancelledError:
-            paths.extend([folder, *watchable])
+            pass
         self._task = None
         logger.info("File watcher stopped")
 
