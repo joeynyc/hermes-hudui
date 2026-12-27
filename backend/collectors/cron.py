@@ -162,8 +162,8 @@ def _load_runs(cron_dir: Path) -> dict[str, list[CronRun]]:
     return runs
 
 
-def collect_cron(hermes_dir: str | None = None) -> CronState:
-    """Collect cron job data from jobs.json plus notepad/execution ledgers."""
+def collect_cron(hermes_dir: str | None = None, history: bool = True) -> CronState:
+    """Collect cron jobs from jobs.json, with notepad and past runs if ``history``."""
     if hermes_dir is None:
         hermes_dir = default_hermes_dir(hermes_dir)
 
@@ -179,8 +179,8 @@ def collect_cron(hermes_dir: str | None = None) -> CronState:
     except (json.JSONDecodeError, OSError):
         return CronState()
 
-    notepad = _load_notepad(cron_dir)
-    runs = _load_runs(cron_dir)
+    notepad = _load_notepad(cron_dir) if history else {}
+    runs = _load_runs(cron_dir) if history else {}
     jobs = []
     for j in data.get("jobs", []):
         repeat = j.get("repeat", {})
