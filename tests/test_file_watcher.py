@@ -67,6 +67,70 @@ def test_unreadable_folders_do_not_stop_updates_from_the_others(
             folder.chmod(0o700)
 
 
+@pytest.mark.parametrize("polling", ["0", "1"])
+def test_only_data_folders_are_watched_next_to_the_hermes_program(
+    monkeypatch, tmp_path: Path, polling: str
+) -> None:
+    monkeypatch.setenv("HERMES_HUD_FORCE_POLLING", polling)
+    monkeypatch.setenv("WATCHFILES_POLL_DELAY_MS", "50")
+    home = tmp_path / "home"
+    program = [home / "hermes-agent/venv/lib/x.py", home / "tools/python/x.py"]
+    for folder in ("hermes-agent/venv/lib", "tools/python", "skills/a", "cron", "logs"):
+        (home / folder).mkdir(parents=True)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+
+    seen: set[Path] = set()
+    monkeypatch.setattr(
+        "backend.file_watcher._detect_change_type",
+        lambda path: seen.add(path) or [],
+    )
+    watcher = FileWatcherService(str(home))
+    thread = threading.Thread(target=watcher._run_sync_watcher, daemon=True)
+
+    def wait_for(*files: Path) -> None:
+        deadline = time.monotonic() + 15
+        while not seen.issuperset(files) and time.monotonic() < deadline:
+            assert thread.is_alive(), "the watcher ended"
+            time.sleep(0.02)
+        assert not set(files) - seen
+        assert not seen.intersection(program)
+        seen.clear()
+
+    def write(path: str) -> Path:
+        (home / path).parent.mkdir(parents=True, exist_ok=True)
+        (home / path).write_text("x")
+        return home / path
+
+    try:
+        thread.start()
+        while write("ready") not in seen:
+            assert thread.is_alive(), "the watcher ended"
+            time.sleep(0.02)
+            (home / "ready").unlink()
+        for file in program:
+            file.write_text("x")
+        wait_for(write("skills/a/SKILL.md"), write("config.yaml"))
+
+        # Folders below the root that come later, with files written at once
+        wait_for(write("memories/MEMORY.md"))
+        (tmp_path / "profiles/new").mkdir(parents=True)
+        (tmp_path / "profiles/new/config.yaml").write_text("x")
+        (tmp_path / "profiles").rename(home / "profiles")
+        wait_for(home / "profiles/new/config.yaml")
+        wait_for(write("profiles/new/SOUL.md"))
+        (home / "cron").rename(tmp_path / "old")
+        wait_for(write("cron/jobs.json"))
+        wait_for(write("cron/executions.db"))
+        (home / "logs").rmdir()
+        (home / "logs").symlink_to(linked)
+        (linked / "agent.log").write_text("x")
+        wait_for(home / "logs/agent.log")
+    finally:
+        watcher._stop_event.set()
+        thread.join(timeout=10)
+
+
 def test_file_watcher_uses_native_events_by_default(monkeypatch) -> None:
     monkeypatch.delenv("HERMES_HUD_FORCE_POLLING", raising=False)
     assert _force_polling() is False

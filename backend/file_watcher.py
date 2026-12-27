@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Generator
 
 from watchfiles import Change, DefaultFilter, watch
 
@@ -110,6 +112,13 @@ _STATE_DB_NAMES = frozenset(
 )
 
 
+# Hermes' own program, which it installs next to its data: its checkout, virtualenvs
+# and runtimes. The HUD reads nothing in them, and they can hold 100,000 files.
+_PROGRAM_DIRS = frozenset(
+    {"hermes-agent", "installs", "node", "node_modules", "runtimes", "tools"}
+)
+
+
 def _should_ignore(path: Path) -> bool:
     """Check if file should be ignored."""
     name = path.name
@@ -147,7 +156,7 @@ class FileWatcherService:
     """Service that watches Hermes data directory for changes."""
 
     def __init__(self, hermes_dir: str | None = None):
-        self.hermes_dir = Path(default_hermes_dir(hermes_dir))
+        self.hermes_dir = Path(default_hermes_dir(hermes_dir)).absolute()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._on_change: Callable[[list[str], Path], None] | None = None
@@ -188,14 +197,18 @@ class FileWatcherService:
         self._task = None
         logger.info("File watcher stopped")
 
-    def _get_watch_paths(self) -> list[Path]:
+    def _is_program_dir(self, path: Path) -> bool:
+        return path.name in _PROGRAM_DIRS and path.parent == self.hermes_dir
+
+    def _get_watch_paths(self, root: Path | None = None) -> list[Path]:
         """Watch the root once; watchfiles monitors descendants recursively.
 
         Its walk ends at the first folder it may not read, so everything after
         that would go unwatched. If there is such a folder, also list what is
         next to it and next to each of its parents.
         """
-        paths = [self.hermes_dir]
+        root = root or self.hermes_dir
+        paths = [root]
 
         def scan(folder: Path, parents: tuple[tuple[int, int], ...]) -> bool:
             """Return whether everything below ``folder`` can be watched."""
@@ -208,6 +221,7 @@ class FileWatcherService:
                     return False
                 with os.scandir(folder) as entries:
                     children = [Path(entry.path) for entry in entries if entry.is_dir()]
+                children = [c for c in children if not self._is_program_dir(c)]
             except OSError:
                 return True  # gone again, or not reachable for watchfiles either
             watchable = [child for child in children if scan(child, (*parents, key))]
@@ -216,13 +230,91 @@ class FileWatcherService:
             paths.extend([folder, *watchable])
             return False
 
-        scan(self.hermes_dir, ())
+        scan(root, ())
         return paths
+
+    def _changes(self) -> Generator[set[tuple[Change, str]], None, None]:
+        """Yield changes like ``watchfiles.watch``, but none in Hermes' own program.
+
+        watchfiles cannot leave out a folder. On Linux and when polling it visits
+        everything it watches, so there the folders with data are watched one by
+        one, next to the root without its folders.
+        """
+        options = {
+            "stop_event": self._stop_event,
+            "force_polling": _force_polling(),
+            "poll_delay_ms": 2000,
+        }
+        visits_all = sys.platform == "linux" or options["force_polling"]
+        if not visits_all or not any((self.hermes_dir / d).is_dir() for d in _PROGRAM_DIRS):
+            paths = self._get_watch_paths()
+            yield from watch(
+                *paths,
+                watch_filter=_HermesFilter(),
+                # This hides every error at the start, not only denied folders
+                ignore_permission_denied=len(paths) > 1,
+                **options,
+            )
+            return
+
+        # These return after 1 ms, so that one thread can ask several watchers
+        options |= {"watch_filter": None, "step": 1, "rust_timeout": 1, "yield_on_timeout": True}
+        changes: set[tuple[Change, str]] = set()
+
+        def watch_folders(folders: list[Path]) -> Generator:
+            folders = [
+                folder for folder in folders
+                if os.access(folder, os.R_OK) and not self._is_program_dir(folder)
+            ]
+            paths = [path for folder in folders for path in self._get_watch_paths(folder)]
+            watcher = watch(
+                *paths, ignore_permission_denied=len(paths) > len(folders), **options
+            )
+            changes.update(next(watcher, set()))  # nothing is watched before this
+            return watcher
+
+        root = watch(self.hermes_dir, recursive=False, **options)
+        changes.update(next(root, set()))
+        folders = [path for path in self.hermes_dir.iterdir() if path.is_dir()]
+        watchers = {self.hermes_dir: watch_folders(folders)}
+        wanted = _HermesFilter()
+        deadline = 0.0
+        while not self._stop_event.is_set():
+            # Wait for 50 ms without a change, at most 1.6 s, as watchfiles does
+            time.sleep(0.05)
+            count = len(changes)
+            root_changes = next(root, set())
+            changes.update(root_changes)
+            for name in {name for change, name in root_changes if change != Change.modified}:
+                folder = Path(name)
+                watchers.pop(folder, None)
+                if not folder.is_dir() or self._is_program_dir(folder):
+                    continue
+                try:
+                    watchers[folder] = watch_folders([folder])
+                except (OSError, RuntimeError):
+                    logger.warning(f"Cannot watch {folder}", exc_info=True)
+                # Files that were there before the watcher
+                for parent, _, files in os.walk(folder):
+                    changes.update((Change.added, os.path.join(parent, file)) for file in files)
+            for watcher in watchers.values():
+                changes.update(
+                    (change, name) for change, name in next(watcher, set())
+                    # The root's own watcher reports these. When polling, this one
+                    # would report a deleted folder again and again.
+                    if Path(name).parent != self.hermes_dir
+                )
+            if not changes:
+                continue
+            if not count:
+                deadline = time.monotonic() + 1.6
+            if len(changes) == count or time.monotonic() > deadline:
+                if batch := {change for change in changes if wanted(*change)}:
+                    yield batch
+                changes.clear()
 
     def _run_sync_watcher(self) -> None:
         """Synchronous watcher to run in background thread."""
-        import time
-
         # Track last broadcast time per data type (throttle: max 1 broadcast per 5 seconds per type)
         last_broadcast: dict[str, float] = {}
         MIN_BROADCAST_INTERVAL = 5.0  # seconds
@@ -241,19 +333,9 @@ class FileWatcherService:
                 last_broadcast[dt] = now
 
         try:
-            watch_paths = [str(p) for p in self._get_watch_paths()]
-
             # Native inotify/FSEvents is the low-CPU default. Polling remains an
             # explicit fallback for NFS, Docker bind mounts, WSL1, and VM shares.
-            for changes in watch(
-                *watch_paths,
-                stop_event=self._stop_event,
-                force_polling=_force_polling(),
-                poll_delay_ms=2000,
-                watch_filter=_HermesFilter(),
-                # This hides every error at the start, not only denied folders
-                ignore_permission_denied=len(watch_paths) > 1,
-            ):
+            for changes in self._changes():
                 if self._stop_event.is_set():
                     break
 
