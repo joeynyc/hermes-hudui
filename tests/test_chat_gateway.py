@@ -479,6 +479,24 @@ def test_message_survives_a_lost_answer_and_runs_once(chat, monkeypatch, how, en
     assert not chat.gateway.popened
 
 
+def test_tool_that_started_while_the_answer_was_lost_gets_no_lone_end(chat, monkeypatch):
+    def script(turn):
+        call = {"tool_call_id": "c1", "tool_name": "terminal"}
+        turn.event("tool.start", {**call, "args": {}})
+        wait_for(lambda: len(chat.gateway.sent("prompt.submit")) == 2)
+        time.sleep(0.1)
+        turn.event("tool.complete", {**call, "result": "ok"})
+        return DONE
+
+    chat.gateway.script = script
+    lose_submits(chat, monkeypatch, "silent")
+    events = list(chat.engine.send_message(chat.session.id, "hi").iter_events())
+    started = {e.data["toolCallId"] for e in events if e.type == "tool-input-available"}
+    ended = {e.data["toolCallId"] for e in events if e.type == "tool-output-available"}
+    assert ended <= started
+    assert page(events) == ["the answer", "finish"]
+
+
 def test_chat_keeps_its_session_if_hermes_never_confirms(chat, monkeypatch):
     lose_submits(chat, monkeypatch, "accepted", times=2)
     assert "lost" in send(chat)[-1][1]

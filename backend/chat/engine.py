@@ -582,7 +582,9 @@ class ChatEngine:
                 streamer.emit_tool_start(
                     payload["tool_call_id"], payload["tool_name"], payload.get("args") or {}
                 )
-            elif kind == "tool.complete":
+            elif kind == "tool.complete" and payload["tool_call_id"] in tools:
+                # The start can be lost with a connection. The page rejects an end
+                # without one, and the whole call follows from state.db.
                 streamer.emit_tool_end(payload["tool_call_id"])
 
         try:
