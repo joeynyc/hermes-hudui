@@ -64,7 +64,7 @@ async function main() {
 
       writes.push([request.method(), pathname])
       if (request.method() === 'POST' && pathname === sessionsURL && serverSession === null) {
-        serverSession = { ...session, id: 'synthetic-restored', title: 'Restored Chat' }
+        serverSession = { ...session, id: request.postDataJSON().id, title: 'Restored Chat' }
         return route.fulfill({ json: serverSession })
       }
       if (request.method() !== 'POST' || pathname !== messageURL) return route.fulfill({ status: 405 })
@@ -139,6 +139,7 @@ async function main() {
     assert.equal(await toolCard.count(), 1)
     assert.equal(toolRuns, 1)
     assert.equal(pageLoads, 1)
+    assert.equal(serverSession.id, session.id, 'A restored chat keeps its id')
     assert.deepEqual(writes.slice(3), [['POST', messageURL], ['POST', sessionsURL]])
     console.log('Chat Retry also restored saved history after a synthetic session loss.')
   } finally {

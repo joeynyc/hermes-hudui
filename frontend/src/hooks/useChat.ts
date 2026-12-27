@@ -32,7 +32,8 @@ export interface ComposerState {
 
 // ── localStorage helpers ───────────────────────────────────────────────────
 
-const MESSAGES_KEY = (id: string) => `hud-chat-msgs-${id}`
+const MESSAGES_PREFIX = 'hud-chat-msgs-'
+const MESSAGES_KEY = (id: string) => MESSAGES_PREFIX + id
 const SESSIONS_KEY = 'hud-chat-sessions'
 
 export function saveMessages(sessionId: string, msgs: UIMessage[]) {
@@ -54,6 +55,20 @@ export function loadMessages(sessionId: string): UIMessage[] {
   } catch { return [] }
 }
 
+// A stored history that this version cannot read looks like an empty chat. Copy it
+// aside before the first save replaces it; false means it must stay as it is.
+function keepUnreadable(sessionId: string): boolean {
+  const raw = localStorage.getItem(MESSAGES_KEY(sessionId))
+  if (!raw || raw === '[]') return true
+  try {
+    localStorage.setItem(`hud-chat-unreadable-${sessionId}`, raw)
+    return true
+  } catch {
+    console.warn(`Chat history for ${sessionId} not persisted (storage quota?)`)
+    return false
+  }
+}
+
 export function removeMessages(sessionId: string) {
   localStorage.removeItem(MESSAGES_KEY(sessionId))
 }
@@ -64,11 +79,25 @@ export function saveSessions(sessions: SessionSummary[]) {
   } catch { /* quota exceeded */ }
 }
 
+// Every chat this browser knows, including any whose history is stored but
+// which is missing from the list, so that no history becomes unreachable.
 export function loadSavedSessions(): SessionSummary[] {
+  let saved: SessionSummary[] = []
   try {
-    const raw = localStorage.getItem(SESSIONS_KEY)
-    return raw ? JSON.parse(raw) : []
-  } catch { return [] }
+    saved = JSON.parse(localStorage.getItem(SESSIONS_KEY) ?? '[]')
+  } catch { /* unreadable list: the histories still name their chats */ }
+  const ids = new Set(saved.map((s) => s.id))
+  const unlisted = Object.keys(localStorage)
+    .filter((key) => key.startsWith(MESSAGES_PREFIX))
+    .map((key) => key.slice(MESSAGES_PREFIX.length))
+    .filter((id) => !ids.has(id) && loadMessages(id).length > 0)
+  return [...saved, ...unlisted.map((id) => ({ id, title: `Chat ${id}`, backend_type: 'cli', is_active: true }))]
+}
+
+// Saved chats that the server does not have, e.g. because it was restarted
+export function findLostSessions(sessions: SessionSummary[]): SessionSummary[] {
+  const ids = new Set(sessions.map((s) => s.id))
+  return loadSavedSessions().filter((s) => !ids.has(s.id))
 }
 
 // ── Per-session Chat instances ─────────────────────────────────────────────
@@ -108,12 +137,26 @@ export function useStreamingSessions(): string[] {
 // Read at request time by every session transport; kept current by useChat.
 const langRef = { current: 'en' }
 
+// Another tab may have added turns to the same chat. Keep those when saving,
+// but not messages this tab has seen and dropped, such as a regenerated answer.
+function withUnseenMessages(mine: UIMessage[], stored: UIMessage[], seen: Set<string>): UIMessage[] {
+  const mineIds = new Set(mine.map((m) => m.id))
+  const unseen = stored.filter((m) => !seen.has(m.id) && !mineIds.has(m.id))
+  if (unseen.length === 0) return mine
+  // They were saved before this turn ended, so they go before what it added
+  const added = mine.findIndex((m) => !seen.has(m.id))
+  const at = added === -1 ? mine.length : added
+  return [...mine.slice(0, at), ...unseen, ...mine.slice(at)]
+}
+
 function getOrCreateChat(sessionId: string): Chat<UIMessage> {
   let chat = chatInstances.get(sessionId)
   if (!chat) {
+    const initial = loadMessages(sessionId)
+    const seen = new Set(initial.map((m) => m.id))
     chat = new Chat<UIMessage>({
       id: sessionId,
-      messages: loadMessages(sessionId),
+      messages: initial,
       transport: new DefaultChatTransport({
         api: `/api/chat/sessions/${sessionId}/message`,
         prepareSendMessagesRequest({ messages, body, id, trigger, messageId }) {
@@ -128,9 +171,13 @@ function getOrCreateChat(sessionId: string): Chat<UIMessage> {
       // under the session it belongs to even if the user switched away.
       // Evicted instances (ended sessions) must not resurrect deleted history.
       onFinish: ({ messages: finishedMessages }) => {
-        if (chatInstances.get(sessionId) === chat) {
-          saveMessages(sessionId, finishedMessages)
-        }
+        if (!chat || chatInstances.get(sessionId) !== chat) return
+        const stored = loadMessages(sessionId)
+        if (stored.length === 0 && !keepUnreadable(sessionId)) return
+        const merged = withUnseenMessages(finishedMessages, stored, seen)
+        if (merged !== finishedMessages) chat.messages = merged
+        merged.forEach((m) => seen.add(m.id))
+        saveMessages(sessionId, merged)
       },
     })
     chat['~registerStatusCallback'](recomputeStreaming)
@@ -147,13 +194,6 @@ export async function cancelSessionStream(sessionId: string) {
   try {
     await fetch(`/api/chat/sessions/${sessionId}/cancel`, { method: 'POST' })
   } catch { /* best effort */ }
-}
-
-// Write-through seed: localStorage and any live instance stay in sync.
-export function seedMessages(sessionId: string, msgs: UIMessage[]) {
-  saveMessages(sessionId, msgs)
-  const chat = chatInstances.get(sessionId)
-  if (chat) chat.messages = msgs
 }
 
 export function clearSessionStorage(sessionId: string) {
@@ -343,6 +383,24 @@ export function useChatSessions() {
     return null
   }, [loadSessions])
 
+  // Chats keep their id, so their stored history is neither moved nor rewritten.
+  const restoreSessions = useCallback(async (lost: SessionSummary[]) => {
+    let restored = false
+    for (const { id } of lost) {
+      try {
+        const response = await fetch('/api/chat/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        })
+        restored ||= response.ok
+      } catch (err) {
+        console.error(`Failed to restore session ${id}:`, err)
+      }
+    }
+    if (restored) await loadSessions()
+  }, [loadSessions])
+
   const endSession = useCallback(async (sessionId: string) => {
     try {
       const response = await fetch(`/api/chat/sessions/${sessionId}`, {
@@ -365,5 +423,5 @@ export function useChatSessions() {
     void loadSessions()
   }, [loadSessions])
 
-  return { sessions, loading, createSession, endSession, refresh: loadSessions }
+  return { sessions, loading, createSession, restoreSessions, endSession, refresh: loadSessions }
 }
