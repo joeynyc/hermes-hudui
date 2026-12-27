@@ -173,8 +173,8 @@ export function useWebSocket(): UseWebSocketReturn {
           const typeToPath: Record<string, string> = {
             sessions: '/sessions',
             skills: '/skills',
-            memory: '/state',
-            user: '/state',
+            memory: '/memory',
+            user: '/memory',
             patterns: '/patterns',
             profiles: '/profiles',
             cron: '/cron',
@@ -186,12 +186,18 @@ export function useWebSocket(): UseWebSocketReturn {
             gateway: '/gateway',
             plugins: '/plugins',
             'model-info': '/model-info',
+            providers: '/providers',
+            // Not `sudo`: every log line sends that, and /sudo searches all messages
+            'sudo-config': '/sudo',
           }
+          // Panels besides Profiles and Health that show values from config.yaml
+          const configTypes = ['providers', 'model-info', 'gateway', 'sudo-config']
+          const affectedTypes = changedTypes.includes('config') ? [...changedTypes, ...configTypes] : changedTypes
 
           const healthTypes = new Set(['health', 'config', 'gateway', 'plugins', 'model-info'])
 
           // Silently revalidate matching SWR keys (keep stale data, update in background)
-          changedTypes.forEach((dataType) => {
+          affectedTypes.forEach((dataType) => {
             if (healthTypes.has(dataType)) {
               revalidateHealth()
             }
