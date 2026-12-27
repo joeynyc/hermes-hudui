@@ -9,11 +9,18 @@ positive repeat, absolute workdir), and subprocess error propagation. The
 
 from __future__ import annotations
 
+import asyncio
+import json
+import subprocess
+import sys
+import time
+
 import pytest
 from fastapi import HTTPException
 
 import backend.api.cron as cron
-from backend.api.cron import CreateCronBody, create_job, delete_job
+from backend.api.cron import CreateCronBody, create_job, delete_job, get_cron, run_job
+from backend.websocket_manager import WebSocketManager
 
 
 class _FakeCompleted:
@@ -204,3 +211,138 @@ def test_missing_hermes_binary_returns_503(monkeypatch) -> None:
 def test_cron_mutation_routes_are_registered(registered_routes) -> None:
     assert ("POST", "/api/cron") in registered_routes
     assert ("DELETE", "/api/cron/{job_id}") in registered_routes
+
+
+# ``hermes cron run`` exits only when the job is done. This stand-in prints more
+# than a pipe holds, then waits for ``finish`` to appear and exits with its content.
+_FAKE_HERMES = """#!{python}
+import os, pathlib, sys, time
+home = pathlib.Path(os.environ["HERMES_HOME"])
+job = sys.argv[-1]
+print("secret-token " * 20000, flush=True)
+print("secret-token " * 20000, file=sys.stderr, flush=True)
+own_session = os.getsid(0) == os.getpid()
+deadline = time.monotonic() + 20
+while not (home / "finish").exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+(home / f"{{job}}.done").write_text(f"{{sys.argv[1:]}} own_session={{own_session}}")
+sys.exit(int((home / "finish").read_text()))
+"""
+
+
+@pytest.fixture
+def slow_hermes(tmp_path, monkeypatch):
+    """A real process as hermes, and a Hermes home with two jobs."""
+    binary = tmp_path / "hermes"
+    binary.write_text(_FAKE_HERMES.format(python=sys.executable))
+    binary.chmod(0o755)
+    (tmp_path / "cron").mkdir()
+    (tmp_path / "cron" / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "job1"}, {"id": "job2"}]})
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cron, "_HERMES_BIN", str(binary))
+    monkeypatch.setattr(cron, "_manual_runs", {}, raising=False)
+    yield tmp_path
+    (tmp_path / "finish").write_text("0")
+
+
+def _finish(home, exit_code: int = 0) -> None:
+    (home / "finish.new").write_text(str(exit_code))
+    (home / "finish.new").replace(home / "finish")
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 15
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def _manual_run(job_id: str) -> dict | None:
+    return next(j for j in get_cron()["jobs"] if j["id"] == job_id).get("manual_run")
+
+
+def test_run_is_not_cut_off_when_the_job_outlasts_the_cli_limit(slow_hermes, monkeypatch) -> None:
+    # Shorten the limit of the other actions instead of waiting 10 seconds for it.
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        cron.subprocess, "run", lambda *a, **kw: real_run(*a, **{**kw, "timeout": 0.5})
+    )
+    assert run_job("job1") == {"status": "ok"}
+    time.sleep(1)
+    _finish(slow_hermes)
+
+    done = slow_hermes / "job1.done"
+    _wait_for(done.exists)
+    assert done.read_text() == "['cron', 'run', '--', 'job1'] own_session=True"
+    _wait_for(lambda: not _manual_run("job1")["running"])
+    assert _manual_run("job1")["failed_at"] is None
+
+
+def test_run_refuses_a_second_start_of_the_same_job_only(slow_hermes) -> None:
+    run_job("job1")
+    assert _manual_run("job1")["running"] is True
+    assert _manual_run("job2") is None
+    with pytest.raises(HTTPException) as exc:
+        run_job("job1")
+    assert exc.value.status_code == 409
+    run_job("job2")
+
+    _finish(slow_hermes)
+    _wait_for(lambda: not _manual_run("job1")["running"])
+    assert run_job("job1") == {"status": "ok"}
+
+
+def test_failed_run_is_reported_without_its_output(slow_hermes) -> None:
+    _finish(slow_hermes, exit_code=3)
+    run_job("job1")
+    _wait_for(lambda: not _manual_run("job1")["running"])
+
+    run = _manual_run("job1")
+    assert run["exit_code"] == 3
+    assert run["failed_at"]
+    assert "secret" not in json.dumps(get_cron())
+
+    _finish(slow_hermes)
+    run_job("job1")
+    _wait_for(lambda: not _manual_run("job1")["running"])
+    assert _manual_run("job1")["failed_at"] is None
+
+
+def test_open_pages_are_told_when_a_run_has_ended(slow_hermes, monkeypatch) -> None:
+    class Page:
+        def __init__(self) -> None:
+            self.messages: asyncio.Queue = asyncio.Queue()
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_text(self, text: str) -> None:
+            # What a page that refetches on this message would see
+            self.messages.put_nowait((json.loads(text), _manual_run("job1")["running"]))
+
+    async def scenario():
+        manager, page = WebSocketManager(), Page()
+        monkeypatch.setattr(cron, "ws_manager", manager)
+        await manager.connect(page)
+        await asyncio.to_thread(run_job, "job1")
+        assert page.messages.empty()
+        _finish(slow_hermes)
+        return await asyncio.wait_for(page.messages.get(), 15)
+
+    message, still_running = asyncio.run(scenario())
+    assert message == {"type": "data_changed", "data_types": ["cron"]}
+    assert still_running is False
+
+
+def test_run_refuses_before_starting_anything(slow_hermes, monkeypatch) -> None:
+    for job_id, status in (("--help", 400), ("ghost", 404)):
+        with pytest.raises(HTTPException) as exc:
+            run_job(job_id)
+        assert exc.value.status_code == status
+    monkeypatch.setattr(cron, "_HERMES_BIN", None)
+    with pytest.raises(HTTPException) as exc:
+        run_job("job1")
+    assert exc.value.status_code == 503
+    assert cron._manual_runs == {}

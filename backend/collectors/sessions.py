@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -13,10 +15,17 @@ logger = logging.getLogger(__name__)
 
 from ..cache import get_cached_or_compute
 from .models import DailyStats, SessionInfo, SessionsState
-from .utils import default_hermes_dir, safe_get
+from .utils import database_signature, default_hermes_dir, safe_get
 
 SESSION_LIST_LIMIT = 500
 TOOL_USAGE_MESSAGE_LIMIT = 10_000
+
+# Every open page asks for the sessions at the moment a change is announced. They
+# share one read. Shorter than the watcher waits before it announces a change, so
+# that the answer to an announcement always contains the change.
+_SHARED_SECONDS = 0.4
+_read_lock = threading.Lock()
+_last_read: dict[str, tuple[list, float, SessionsState]] = {}
 
 
 def _extract_tool_usage(
@@ -222,7 +231,7 @@ def _do_collect_sessions(
     session_limit: int = SESSION_LIST_LIMIT,
     totals_only: bool = False,
 ) -> SessionsState:
-    """Actually read sessions from SQLite (internal, uncached)."""
+    """Read all but the tool usage from SQLite (internal, uncached)."""
     sessions: list[SessionInfo] = []
     daily_stats: list[DailyStats] = []
     aggregate_by_source: dict[str, int] = {}
@@ -305,13 +314,9 @@ def _do_collect_sessions(
             raise  # a failed refresh must not replace good totals with zeros
         logger.warning("Error reading sessions from state.db", exc_info=True)
 
-    # Tool usage
-    tool_usage = {} if totals_only else _extract_tool_usage(db_path)
-
     return SessionsState(
         sessions=sessions,
         daily_stats=daily_stats,
-        tool_usage=tool_usage,
         aggregate_by_source=aggregate_by_source,
         earliest_started_at=earliest_started_at,
         latest_started_at=latest_started_at,
@@ -327,7 +332,11 @@ def collect_session_totals(hermes_dir: str | None = None) -> SessionsState:
 
 
 def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
-    """Collect session data from state.db (cached, invalidates on db change)."""
+    """Collect session data from state.db.
+
+    Only the tool usage, which takes nearly all the time, is cached. A cached list
+    would hide new sessions: their rows reach state.db itself only later, from its WAL.
+    """
     if hermes_dir is None:
         hermes_dir = default_hermes_dir(hermes_dir)
 
@@ -335,9 +344,18 @@ def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
     if not db_path.exists():
         return SessionsState()
 
-    return get_cached_or_compute(
-        cache_key=f"sessions:{hermes_dir}",
-        compute_fn=lambda: _do_collect_sessions(str(db_path)),
-        file_paths=[db_path],
-        ttl=30,  # 30 second cache even if file unchanged
-    )
+    with _read_lock:
+        signature = database_signature(db_path)
+        if last := _last_read.get(str(db_path)):
+            known, finished, state = last
+            if known == signature and time.monotonic() - finished < _SHARED_SECONDS:
+                return state
+        state = _do_collect_sessions(str(db_path))
+        state.tool_usage = get_cached_or_compute(
+            cache_key=f"sessions:{hermes_dir}",
+            compute_fn=lambda: _extract_tool_usage(str(db_path)),
+            file_paths=[db_path],
+            ttl=30,  # 30 second cache even if file unchanged
+        )
+        _last_read[str(db_path)] = (signature, time.monotonic(), state)
+        return state
