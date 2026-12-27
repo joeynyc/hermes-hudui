@@ -295,8 +295,10 @@ class FileWatcherService:
         while not self._stop_event.is_set():
             changes = folder_changes()
             root_changes = next(root, set())
-            if root_changes and not changes:
-                changes = folder_changes()  # they may have changed together
+            if changes or root_changes:
+                # The others may have changed together with these
+                changes |= folder_changes()
+                root_changes |= next(root, set())
             for name in {name for change, name in root_changes if change != Change.modified}:
                 folder = Path(name)
                 watchers.pop(folder, None)
