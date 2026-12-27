@@ -48,15 +48,30 @@ class FakeProcess:
         self.killed = True
 
 
-def fresh_engine(monkeypatch):
+def install_hermes(tmp_path):
+    """A git checkout and the launcher its installer writes to ~/.local/bin."""
+    root = tmp_path / "hermes-agent"
+    (root / "hermes_cli").mkdir(parents=True)
+    (root / "hermes_cli" / "main.py").write_text("# one\n")
+    launcher = tmp_path / "hermes"
+    launcher.write_text(f'#!/bin/sh\nexec "{root}/venv/bin/python" "{root}/hermes" "$@"\n')
+    return launcher, root
+
+
+def fresh_engine(monkeypatch, version="0.21.3", install=("/usr/bin/hermes", "")):
     import backend.chat.engine as engine_module
 
+    launcher, root = install
     engine_module.ChatEngine._instance = None
-    monkeypatch.setattr(engine_module.shutil, "which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(launcher))
     monkeypatch.setattr(
         engine_module.subprocess,
         "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0),
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=f"Hermes Agent v{version} (2026.9.14)\n"
+            f"Install directory: {root}\nInstall method: git\n".encode(),
+        ),
     )
     return engine_module.ChatEngine()
 
@@ -113,7 +128,7 @@ def test_send_message_resumes_captured_hermes_session(monkeypatch):
         return processes.pop(0)
 
     monkeypatch.setattr("backend.chat.engine.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
     collect_events(engine.send_message(session.id, "again"))
@@ -134,7 +149,7 @@ def test_completed_stream_is_removed_from_composer_state(monkeypatch):
             stderr_lines=[b"session_id: hermes-clean\n"],
         ),
     )
-    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args: None)
+    monkeypatch.setattr("backend.chat.engine._emit_tool_events", lambda *args, **kwargs: None)
 
     collect_events(engine.send_message(session.id, "hello"))
 
@@ -657,6 +672,436 @@ asyncio.run(serve())
     pid = int(result.stdout)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def run_live_turn(monkeypatch, tmp_path, steps, stderr=(), returncode=0):
+    """Stream one turn from a CLI that supports stream-json.
+
+    A step is an event, raw output bytes, or a function run at that moment.
+    """
+    install = install_hermes(tmp_path)
+    engine = fresh_engine(monkeypatch, version="0.21.4", install=install)
+    monkeypatch.setattr(
+        "backend.chat.engine.default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    session = engine.create_session()
+    commands = []
+
+    class LiveStdout:
+        def __init__(self):
+            self.steps = iter(steps)
+
+        def read1(self, _size):
+            for step in self.steps:
+                if callable(step):
+                    step()
+                elif isinstance(step, bytes):
+                    return step
+                else:
+                    return json.dumps(step).encode() + b"\n"
+            return b""
+
+    def popen(cmd, **_kwargs):
+        commands.append(cmd)
+        process = FakeProcess(stderr_lines=stderr, returncode=returncode)
+        process.stdout = LiveStdout()
+        return process
+
+    monkeypatch.setattr("backend.chat.engine.subprocess.Popen", popen)
+    events = collect_events(engine.send_message(session.id, "hi"))
+    return engine, session, events, commands
+
+
+def outline(events):
+    """The turn as a page shows it, with streamed text joined per block."""
+    shown = []
+    for event in events:
+        data = event.data
+        if event.type == "text-start":
+            shown.append("")
+        elif event.type == "text-delta":
+            shown[-1] += data["delta"]
+        elif event.type == "reasoning-delta":
+            shown.append(("reasoning", data["delta"]))
+        elif event.type == "tool-input-available":
+            shown.append(("start", data["toolCallId"]))
+        elif event.type == "tool-output-available":
+            shown.append(("end", data["toolCallId"]))
+        elif event.type in ("finish", "error"):
+            shown.append(event.type)
+    return shown
+
+
+INIT = {"type": "system", "subtype": "init", "session_id": "s1"}
+SESSION_LINE = [b"\n", b"session_id: s1\n"]
+
+
+def test_live_turn_shows_each_step_once_and_in_order(monkeypatch, tmp_path):
+    now = time.time()
+    _seed_state_db(tmp_path / "state.db", [])
+
+    def save(calls, reasoning, timestamp):
+        calls = [
+            {"id": i, "function": {"name": name, "arguments": "{}"}}
+            for i, name in calls
+        ]
+        with sqlite3.connect(tmp_path / "state.db") as conn:
+            conn.execute(
+                "INSERT INTO messages VALUES ('s1', ?, ?, ?)",
+                (json.dumps(calls) if calls else None, reasoning, timestamp),
+            )
+        conn.close()
+
+    batch = [("a", "read"), ("b", "read"), ("c", "blocked")]
+    engine, session, events, commands = run_live_turn(
+        monkeypatch,
+        tmp_path,
+        [
+            b"a startup notice\n",
+            INIT,
+            {"type": "text", "text": "Let me "},
+            {"type": "text", "text": "look."},
+            lambda: save(batch, "plan", now + 10),
+            {"type": "tool_use", "name": "read"},
+            {"type": "tool_use", "name": "read"},
+            {"type": "tool_result", "name": "read", "output": "x"},
+            {"type": "tool_result", "name": "read", "output": "x"},
+            {"type": "brand_new_event"},
+            b'["not an object"]\n{"type": "text", "te',
+            b'xt": "\\n\\nAll "}\n',
+            {"type": "text", "text": "good \u26a0"},
+            lambda: save(batch, "plan", now + 10),  # copied by compression
+            lambda: save([], "last thought", now + 20),
+            {"type": "result", "text": "All good \u26a0", "exit_code": 0},
+        ],
+        SESSION_LINE,
+    )
+
+    assert commands[0][-2:] == ["--format", "stream-json"]
+    assert outline(events) == [
+        "Let me look.",
+        ("reasoning", "plan"),
+        ("start", "a"),
+        ("start", "b"),
+        ("start", "c"),
+        ("end", "a"),
+        ("end", "b"),
+        ("end", "c"),  # blocked calls have no result event
+        "All good \u26a0",
+        ("reasoning", "last thought"),
+        "finish",
+    ]
+    assert session.hermes_session_id == "s1"
+    assert engine.get_composer_state(session.id).first_token_ms is not None
+
+
+# Hermes 1.0.2 runs tools in its gateway, not below the `hermes chat` process.
+# On SIGTERM only text mode has the gateway end the run first; with stream-json
+# the process just dies and the tool goes on.
+GATEWAY = """
+import os, signal, subprocess, time
+tools = {{}}
+while True:
+    for name in os.listdir("{home}"):
+        kind, _, run = name.partition("-")
+        if kind == "start" and run not in tools:
+            tools[run] = subprocess.Popen(["sleep", "60"])
+            with open("{home}/tmp", "w") as file:
+                file.write(str(tools[run].pid))
+            os.rename("{home}/tmp", "{home}/tool-" + run)
+        elif kind == "interrupt":
+            tools[run].kill()
+            tools[run].wait()
+    time.sleep(0.01)
+"""
+GATEWAY_CLI = """#!{python}
+import json, os, signal, sys, time
+if "--version" in sys.argv:
+    print("Hermes Agent v1.0.2 (2026.9.24)")
+    sys.exit()
+run = sys.argv[sys.argv.index("-q") + 1]
+if "stream-json" in sys.argv:
+    print(json.dumps({{"type": "system", "subtype": "init", "model": "", "session_id": ""}}), flush=True)
+    print("Session: local-" + run, file=sys.stderr, flush=True)
+else:
+    def interrupt(*_):
+        open("{home}/interrupt-" + run, "w").close()
+        time.sleep(0.2)
+        os._exit(130)
+    signal.signal(signal.SIGTERM, interrupt)
+open("{home}/start-" + run, "w").close()
+time.sleep(60)
+"""
+
+
+def _is_running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+@pytest.mark.parametrize(
+    "ending", ["stop", "delete", "new message", "browser gone", "server shutdown"]
+)
+def test_ending_a_run_ends_its_tool_in_the_gateway(monkeypatch, tmp_path, ending):
+    import backend.api.chat as chat_api
+    import backend.chat.engine as engine_module
+
+    hermes = tmp_path / "hermes"
+    hermes.write_text(GATEWAY_CLI.format(python=sys.executable, home=tmp_path))
+    hermes.chmod(0o755)
+    monkeypatch.setattr(engine_module.ChatEngine, "_instance", None)
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(hermes))
+    monkeypatch.setattr(
+        engine_module, "default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    engine = engine_module.ChatEngine()
+    monkeypatch.setattr(chat_api, "chat_engine", engine)
+    monkeypatch.setattr(chat_api, "_ABANDON_GRACE_S", 0)
+
+    def tool_of(run):
+        deadline = time.time() + 5
+        while not (tmp_path / f"tool-{run}").exists():
+            assert time.time() < deadline, f"the tool of {run} did not start"
+            time.sleep(0.01)
+        return int((tmp_path / f"tool-{run}").read_text())
+
+    gateway = subprocess.Popen(
+        [sys.executable, "-c", GATEWAY.format(home=tmp_path)], start_new_session=True
+    )
+    try:
+        session = engine.create_session()
+        streamer = engine.send_message(session.id, "mine")
+        mine = tool_of("mine")
+        (tmp_path / "start-other").touch()  # a run the HUD did not start
+        other = tool_of("other")
+
+        if ending == "stop":
+            chat_api.cancel_stream(session.id)
+        elif ending == "delete":
+            chat_api.end_session(session.id)
+        elif ending == "new message":
+            engine.send_message(session.id, "next")
+        elif ending == "browser gone":
+            asyncio.run(chat_api._cancel_if_abandoned(session.id, streamer))
+        else:
+            engine.cleanup_all()
+
+        deadline = time.time() + 2
+        while _is_running(mine) and time.time() < deadline:
+            time.sleep(0.01)
+        assert not _is_running(mine), "the tool is still running"
+        assert _is_running(other)
+        assert gateway.poll() is None
+        if ending == "new message":
+            assert _is_running(tool_of("next"))
+    finally:
+        engine.cleanup_all()
+        os.killpg(gateway.pid, signal.SIGKILL)
+        gateway.wait()
+
+
+# Hermes 0.21.4 to 0.22.0: the call is in state.db just before its event.
+LIVE_CLI = """#!{python}
+import json, os, sqlite3, sys, time
+if "--version" in sys.argv:
+    print("Hermes Agent v0.22.0 (2026.10.14)")
+    print("Install directory: {home}")
+    sys.exit()
+session = "20261014_120000_abcdef"
+call = {{"command": "sleep 8; date ."}}
+
+def out(kind, **data):
+    print(json.dumps({{"type": kind, **data, "timestamp": int(time.time() * 1000)}}), flush=True)
+
+out("system", subtype="init", model="m", session_id=session)
+with sqlite3.connect("{home}/state.db") as db:
+    db.execute("INSERT INTO messages VALUES (?, ?, NULL, ?)", (session, json.dumps(
+        [{{"id": "call_1", "function": {{"name": "terminal", "arguments": json.dumps(call)}}}}]
+    ), time.time()))
+out("tool_use", name="terminal", tool_call_id="call_1", input=call)
+while not os.path.exists("{home}/tool-may-end"):
+    time.sleep(0.01)
+out("tool_result", name="terminal", tool_call_id="call_1", output="...", duration_ms=8270, is_error=True)
+out("text", text="All ")
+out("text", text="done")
+out("result", session_id=session, exit_code=0, text="All done", tokens={{"input": 1, "output": 2}}, duration_ms=9000)
+print("\\nsession_id: " + session, file=sys.stderr)
+"""
+
+
+def test_tool_card_appears_while_the_tool_runs(monkeypatch, tmp_path):
+    import backend.chat.engine as engine_module
+
+    hermes = tmp_path / "hermes"
+    hermes.write_text(LIVE_CLI.format(python=sys.executable, home=tmp_path))
+    hermes.chmod(0o755)
+    (tmp_path / "hermes_cli").mkdir()
+    (tmp_path / "hermes_cli" / "main.py").touch()
+    _seed_state_db(tmp_path / "state.db", [])
+    monkeypatch.setattr(engine_module.ChatEngine, "_instance", None)
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(hermes))
+    monkeypatch.setattr(
+        engine_module, "default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    engine = engine_module.ChatEngine()
+    session = engine.create_session()
+    streamer = engine.send_message(session.id, "hi")
+
+    try:
+        # The tool is still running: it only ends once its card was seen.
+        started = [streamer._queue.get(timeout=5).data for _ in range(2)][-1]
+        assert started["toolCallId"] == "call_1"
+        assert started["input"] == {"command": "sleep 8; date ."}
+    finally:
+        (tmp_path / "tool-may-end").touch()
+    assert outline(collect_events(streamer, timeout=5)) == [
+        ("end", "call_1"), "All done", "finish",
+    ]
+    assert session.hermes_session_id == "20261014_120000_abcdef"
+
+
+@pytest.mark.parametrize(
+    "streamed, shown",
+    [([], ["42"]), (["Step 42.", "\n"], ["Step 42.\n\n\n42"])],
+)
+def test_answer_that_was_not_streamed_is_still_shown(
+    monkeypatch, tmp_path, streamed, shown
+):
+    texts = [{"type": "text", "text": text} for text in streamed]
+    result = {"type": "result", "text": "42", "exit_code": 0}
+    _, _, events, _ = run_live_turn(
+        monkeypatch, tmp_path, [INIT, *texts, result], SESSION_LINE
+    )
+    assert outline(events) == [*shown, "finish"]
+
+
+@pytest.mark.parametrize(
+    "last, stderr, message",
+    [
+        ({"type": "result", "text": "", "error": "no credit"}, [], "Error: no credit"),
+        (b'{"type": "te', [b"Killed\n"], "Killed"),
+    ],
+)
+def test_failed_live_turn_reports_the_error(
+    monkeypatch, tmp_path, last, stderr, message
+):
+    _, _, events, commands = run_live_turn(
+        monkeypatch, tmp_path, [INIT, last], stderr, returncode=1
+    )
+    assert events[-1].data["errorText"] == f"CLI error: {message}"
+    assert len(commands) == 1  # a turn that may have run tools is never repeated
+
+
+@pytest.mark.parametrize(
+    "version, streams",
+    [("0.21.3", False), ("0.21.4+12.gabc1234", True), ("0.22.0", True),
+     ("0.22.1", False), ("1.0.2", False), ("git.abc1234", False)],
+)
+def test_streaming_is_only_requested_from_a_cli_that_can_stop_it(
+    monkeypatch, tmp_path, version, streams
+):
+    install = install_hermes(tmp_path)
+    engine = fresh_engine(monkeypatch, version=version, install=install)
+    assert engine.is_available()
+    assert engine._can_stream_json() is streams
+
+
+def _replace(path, text):
+    """Swap in a new file with the same size and times, as an installer may."""
+    before = path.stat()
+    new = path.with_name("new")
+    new.write_text(text)
+    os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(new, path)
+
+
+@pytest.mark.parametrize("change", ["code", "launcher", "link", "unfinished", "removed"])
+def test_first_message_after_an_upgrade_is_not_streamed(monkeypatch, tmp_path, change):
+    launcher, root = install_hermes(tmp_path)
+    code = root / "hermes_cli"
+    link = tmp_path / "bin"
+    link.symlink_to(launcher)
+    engine = fresh_engine(monkeypatch, version="0.22.0", install=(link, root))
+    commands = []
+
+    def popen(cmd, **_kwargs):
+        commands.append(cmd)
+        return FakeProcess()
+
+    monkeypatch.setattr("backend.chat.engine.subprocess.Popen", popen)
+    session = engine.create_session()
+    collect_events(engine.send_message(session.id, "before"))
+
+    if change == "code":
+        _replace(code / "main.py", "# two\n")
+    elif change == "launcher":
+        _replace(launcher, launcher.read_text())
+    elif change == "link":  # the old version stays on disk, as with Nix
+        other, _ = install_hermes(tmp_path / "v2")
+        link.unlink()
+        link.symlink_to(other)
+    elif change == "unfinished":
+        (code / "gateway_chat.py").touch()
+    else:
+        (code / "main.py").unlink()
+    collect_events(engine.send_message(session.id, "after"))
+
+    assert "--format" in commands[0]
+    assert "--format" not in commands[1]
+
+
+@pytest.mark.parametrize("unclear", ["shim", "no directory", "newer code"])
+def test_plain_output_is_used_when_an_upgrade_could_go_unnoticed(
+    monkeypatch, tmp_path, unclear
+):
+    launcher, root = install_hermes(tmp_path)
+    if unclear == "shim":  # it may run another directory tomorrow
+        launcher.write_text('#!/bin/sh\nexec version-manager exec hermes "$@"\n')
+    elif unclear == "no directory":
+        root = ""
+    else:
+        (root / "hermes_cli" / "gateway_chat.py").touch()
+    engine = fresh_engine(monkeypatch, version="0.22.0", install=(launcher, root))
+    assert engine.is_available()
+    assert engine._can_stream_json() is False
+
+
+def test_cli_upgraded_to_one_that_cannot_be_stopped_is_not_streamed_again(
+    monkeypatch, tmp_path
+):
+    result = {"type": "result", "session_id": "s1", "exit_code": 0, "text": "Done"}
+    engine, session, events, commands = run_live_turn(
+        monkeypatch, tmp_path, [{**INIT, "session_id": ""}, result], SESSION_LINE
+    )
+    assert outline(events) == ["Done", "finish"]
+    collect_events(engine.send_message(session.id, "again"))
+    assert "--format" in commands[0]
+    assert "--format" not in commands[1]
+
+
+def test_other_errors_with_exit_code_2_keep_streaming(monkeypatch, tmp_path):
+    error = "session not found"
+    result = {"type": "result", "session_id": "", "text": "", "error": error}
+    engine, session, events, commands = run_live_turn(
+        monkeypatch, tmp_path, [INIT, result], [f"Error: {error}\n".encode()], returncode=2
+    )
+    assert events[-1].data["errorText"] == f"CLI error: Error: {error}"  # said once
+    collect_events(engine.send_message(session.id, "again"))
+    assert "--format" in commands[1]
+
+
+def test_downgraded_cli_goes_back_to_plain_output(monkeypatch, tmp_path):
+    stderr = [b"hermes: error: unrecognized arguments: --format stream-json\n"]
+    engine, session, events, commands = run_live_turn(
+        monkeypatch, tmp_path, [], stderr, returncode=2
+    )
+    assert events[-1].type == "error"
+    collect_events(engine.send_message(session.id, "again"))
+    assert "--format" in commands[0]
+    assert "--format" not in commands[1]
 
 
 @pytest.mark.parametrize("on_term", ["", "trap '' TERM; "], ids=["normal", "stubborn"])
