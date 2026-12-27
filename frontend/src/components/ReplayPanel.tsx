@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { mutate } from 'swr'
 import Panel from './Panel'
 import { useApi } from '../hooks/useApi'
 import type { ReplayArtifact, ReplayDetail, ReplayEvent, ReplayRun, ReplayRunsResponse } from '../types/replay'
@@ -320,6 +321,14 @@ function RedactionPanel({ sessionId }: { sessionId: string }) {
   )
 }
 
+// Panels that show what an action has written. Nothing else tells them: the
+// replay folder is outside the one the server watches.
+function refreshAfter(path: string, method: string) {
+  const unpublish = path === '/publish' && method === 'DELETE'
+  if (path !== '/redact/scan' && path !== '/view' && !unpublish) void mutate('/api/replay/skills')
+  if (['/publish', '/view', '/fork'].includes(path)) void mutate('/api/replay/gallery')
+}
+
 function ExportActions({ sessionId }: { sessionId: string }) {
   const [status, setStatus] = useState<string>('Safe Share Mode exports redact raw fields by default.')
   const [busy, setBusy] = useState<string | null>(null)
@@ -329,6 +338,7 @@ function ExportActions({ sessionId }: { sessionId: string }) {
     setStatus(`Running ${label}...`)
     try {
       const result = await postReplayAction(sessionId, path, undefined, method)
+      refreshAfter(path, method)
       setStatus(result.export_path ? `${label} created: ${result.export_path}` : `${label} complete.`)
     } catch (error) {
       setStatus(`${label} failed: ${error instanceof Error ? error.message : String(error)}`)
