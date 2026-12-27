@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -10,6 +11,27 @@ from pathlib import Path
 from ..cache import get_cached_or_compute
 from .models import SkillInfo, SkillsState
 from .utils import default_hermes_dir
+
+# Dependency and tool folders, which can hold tens of thousands of files. Hermes
+# ignores them too: a subset of EXCLUDED_SKILL_DIRS in its agent/skill_utils.py.
+_SKIPPED_DIRS = {".git", ".venv", "venv", "node_modules", "site-packages", "__pycache__"}
+
+
+def _find_skills(skills_dir: Path) -> tuple[list[Path], list[str]]:
+    """Return all SKILL.md files, and the folders searched for them."""
+    skill_files: list[Path] = []
+    folders: list[str] = []
+    for folder, subfolders, files in os.walk(skills_dir):
+        subfolders[:] = [name for name in subfolders if name not in _SKIPPED_DIRS]
+        folders.append(folder)
+        if "SKILL.md" in files:
+            skill_md = Path(folder, "SKILL.md")
+            if skill_md.is_file():  # not a broken link
+                skill_files.append(skill_md)
+    # List neighbours together, as Path.rglob does: it decides between equal dates.
+    position = {folder: i for i, folder in enumerate(folders)}
+    skill_files.sort(key=lambda path: position.get(str(path.parent.parent), -1))
+    return skill_files, folders
 
 
 def _parse_skill_md(path: Path) -> dict:
@@ -56,12 +78,12 @@ def _detect_custom(skill: SkillInfo, bulk_timestamps: set[int]) -> bool:
     return skill_minute not in bulk_timestamps
 
 
-def _do_collect_skills(skills_dir: Path) -> SkillsState:
-    """Actually scan skills directory (internal, uncached)."""
+def _do_collect_skills(skills_dir: Path, skill_files: list[Path]) -> SkillsState:
+    """Actually read the skill files (internal, uncached)."""
     skills: list[SkillInfo] = []
     mtimes: list[int] = []
 
-    for skill_md in skills_dir.rglob("SKILL.md"):
+    for skill_md in skill_files:
         stat = skill_md.stat()
         mtime = datetime.fromtimestamp(stat.st_mtime)
         mtime_minute = int(stat.st_mtime) // 60
@@ -105,7 +127,7 @@ def _do_collect_skills(skills_dir: Path) -> SkillsState:
 
 
 def collect_skills(hermes_dir: str | None = None) -> SkillsState:
-    """Collect all skills metadata (cached, invalidates on directory changes)."""
+    """Collect all skills metadata (cached, invalidates on skill changes)."""
     if hermes_dir is None:
         hermes_dir = default_hermes_dir(hermes_dir)
 
@@ -113,9 +135,11 @@ def collect_skills(hermes_dir: str | None = None) -> SkillsState:
     if not skills_dir.exists():
         return SkillsState()
 
+    # Adding, removing or renaming an entry changes the time of its folder.
+    skill_files, folders = _find_skills(skills_dir)
     return get_cached_or_compute(
         cache_key=f"skills:{hermes_dir}",
-        compute_fn=lambda: _do_collect_skills(skills_dir),
-        dir_paths=[skills_dir],
+        compute_fn=lambda: _do_collect_skills(skills_dir, skill_files),
+        file_paths=[*skill_files, *folders],
         ttl=60,  # 60 second cache even if unchanged
     )
