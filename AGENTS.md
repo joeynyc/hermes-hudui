@@ -80,6 +80,7 @@ FastAPI Backend (Python)
 - **`api/chat.py`** — Chat session CRUD, SSE streaming endpoint, cancel endpoint.
 - **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message. Captures `hermes_session_id` from stdout, queries `state.db` post-completion for tool calls and reasoning.
 - **`chat/gateway_link.py`** — Only with `HERMES_HUD_CHAT_GATEWAY=1`: one WebSocket to the Hermes gateway (`hermes gateway attach --json`) kept open between messages, so text and tool cards arrive live. The engine falls back to the command only while Hermes cannot have the message. The ticket must never be logged.
+- **`chat/live_tools.py`** — Follows `state.db` (read-only) while a turn runs, so its tool cards appear as the tools start. Finds a new chat's session by a random mark in the environment of the `hermes` process, which Hermes 0.22.3+ stores with the session; without it the cards come after the turn.
 - **`chat/streamer.py`** — SSE event emitter (`emit_token`, `emit_tool_start`, `emit_tool_end`, `emit_reasoning`, `emit_done`).
 - **`cache.py`** — Mtime-based cache invalidation (sessions 30s, skills 60s, patterns 60s, profiles 45s). Endpoints: `GET /api/cache/stats`, `POST /api/cache/clear`.
 - **`file_watcher.py`** — Watches `~/.hermes/` via native filesystem events and broadcasts `data_changed` events. Frontend auto-refreshes via SWR mutation.

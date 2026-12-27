@@ -23,6 +23,8 @@ class ChatStreamer:
         self._current_tools: dict[str, ToolCall] = {}
         self._text_started: bool = False
         self._reasoning_count: int = 0
+        # (id, timestamp) of the newest state.db row on this stream
+        self.last_row: tuple[int, float] | None = None
 
     def emit(self, event: StreamingEvent) -> None:
         """Queue an event for streaming."""

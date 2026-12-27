@@ -79,6 +79,8 @@ class ChatSession:
     total_tokens: int = 0
     is_active: bool = True
     backend_type: str = "unknown"  # 'direct', 'tmux', 'unavailable'
+    # (id, timestamp) of the newest state.db row delivered to the page
+    delivered_row: Optional[tuple[int, float]] = None
 
 
 @dataclass
