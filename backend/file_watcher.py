@@ -8,13 +8,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Callable
 
 from watchfiles import Change, DefaultFilter, watch
 
 from .cache import clear_cache, clear_cache_prefixes
-from .collectors.utils import default_hermes_dir
+from .collectors.utils import database_signature, default_hermes_dir
 from .websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -52,8 +53,8 @@ DIR_PATTERNS = {
 CACHE_PREFIXES_BY_DATA_TYPE = {
     "sessions": {"sessions"},
     "patterns": {"patterns"},
-    "config": {"profiles", "providers", "gateway", "model_info"},
-    "profiles": {"profiles", "providers", "gateway", "model_info"},
+    "config": {"providers", "gateway", "model_info"},
+    "profiles": {"providers", "gateway", "model_info"},
     "skills": {"skills"},
     "health": {"providers", "gateway", "model_info", "models_dev_cache"},
     "model-info": {"model_info", "models_dev_cache", "providers"},
@@ -132,15 +133,37 @@ def _should_ignore(path: Path) -> bool:
     return False
 
 
+def _is_caused_by_reading(change: Change, path: str) -> bool:
+    """Whether a SQLite reader, such as the HUD itself, can cause this change.
+
+    Reading a WAL database rewrites its -shm file and can create or remove both
+    side files, which polling also reports as a change of their folder. A real
+    write changes the database itself or leaves data in the -wal file, and any
+    other file added to or removed from a folder is reported by its own name.
+    """
+    if path.endswith(".db-wal"):
+        try:
+            return os.path.getsize(path) == 0
+        except OSError:
+            return True  # removed, after its data went into the database
+    if path.endswith(".db-shm"):
+        return True
+    return change is Change.modified and os.path.isdir(path)
+
+
 class _HermesFilter(DefaultFilter):
     """DefaultFilter that also drops high-churn SQLite files at the watchfiles
     layer, so they don't even generate change events to process."""
 
     def __call__(self, change: Change, path: str) -> bool:
         name = os.path.basename(path)
-        if name in _STATE_DB_NAMES:
+        if name in _STATE_DB_NAMES or _is_caused_by_reading(change, path):
             return False
         return super().__call__(change, path)
+
+
+STATE_DB_CHECK_INTERVAL = 0.5  # seconds
+MIN_SESSIONS_ANNOUNCE_INTERVAL = 2.0  # seconds
 
 
 class FileWatcherService:
@@ -150,6 +173,7 @@ class FileWatcherService:
         self.hermes_dir = Path(default_hermes_dir(hermes_dir))
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._state_db_task: asyncio.Task | None = None
         self._on_change: Callable[[list[str], Path], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -172,6 +196,7 @@ class FileWatcherService:
 
         self._stop_event.clear()
         self._task = asyncio.create_task(self._watch_loop())
+        self._state_db_task = asyncio.create_task(self._watch_state_db())
         logger.info(f"File watcher started for {self.hermes_dir}")
 
     async def stop(self) -> None:
@@ -181,6 +206,7 @@ class FileWatcherService:
 
         self._stop_event.set()
         self._task.cancel()
+        self._state_db_task.cancel()
         try:
             await self._task
         except asyncio.CancelledError:
@@ -189,8 +215,35 @@ class FileWatcherService:
         logger.info("File watcher stopped")
 
     def _get_watch_paths(self) -> list[Path]:
-        """Watch the root once; watchfiles monitors descendants recursively."""
-        return [self.hermes_dir]
+        """Watch the root once; watchfiles monitors descendants recursively.
+
+        Its walk ends at the first folder it may not read, so everything after
+        that would go unwatched. If there is such a folder, also list what is
+        next to it and next to each of its parents.
+        """
+        paths = [self.hermes_dir]
+
+        def scan(folder: Path, parents: tuple[tuple[int, int], ...]) -> bool:
+            """Return whether everything below ``folder`` can be watched."""
+            try:
+                info = folder.stat()
+                key = (info.st_dev, info.st_ino)
+                # watchfiles follows a symlink loop once more, so what it finds
+                # there can end the walk too.
+                if key in parents or not os.access(folder, os.R_OK):
+                    return False
+                with os.scandir(folder) as entries:
+                    children = [Path(entry.path) for entry in entries if entry.is_dir()]
+            except OSError:
+                return True  # gone again, or not reachable for watchfiles either
+            watchable = [child for child in children if scan(child, (*parents, key))]
+            if len(watchable) == len(children):
+                return True
+            paths.extend([folder, *watchable])
+            return False
+
+        scan(self.hermes_dir, ())
+        return paths
 
     def _run_sync_watcher(self) -> None:
         """Synchronous watcher to run in background thread."""
@@ -224,6 +277,8 @@ class FileWatcherService:
                 force_polling=_force_polling(),
                 poll_delay_ms=2000,
                 watch_filter=_HermesFilter(),
+                # This hides every error at the start, not only denied folders
+                ignore_permission_denied=len(watch_paths) > 1,
             ):
                 if self._stop_event.is_set():
                     break
@@ -281,6 +336,35 @@ class FileWatcherService:
                     )
         except Exception:
             logger.exception("Error handling file changes")
+
+    async def _watch_state_db(self) -> None:
+        """Tell open pages that sessions or messages changed.
+
+        The watcher ignores state.db, which changes all the time while an agent
+        works. This only compares file times and clears no caches: a page refetches
+        just its session list and transcript. It also looks while no page is
+        connected, so that a write right after a page has loaded is not missed.
+        """
+        db_path = self.hermes_dir / "state.db"
+        seen = database_signature(db_path)
+        changed = False
+        announced_at = float("-inf")
+        while True:
+            await asyncio.sleep(STATE_DB_CHECK_INTERVAL)
+            # A commit becomes visible shortly after its last write to the file, so
+            # announce a change one round after noticing it.
+            now = time.monotonic()
+            if (
+                ws_manager.get_connection_count()
+                and changed
+                and now - announced_at >= MIN_SESSIONS_ANNOUNCE_INTERVAL
+            ):
+                changed = False
+                announced_at = now
+                await ws_manager.broadcast({"type": "sessions_changed"})
+            signature = await asyncio.to_thread(database_signature, db_path)
+            changed = changed or signature != seen
+            seen = signature
 
     async def _watch_loop(self) -> None:
         """Main watch loop - runs sync watcher in thread."""
