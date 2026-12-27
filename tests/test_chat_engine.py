@@ -693,8 +693,8 @@ def outline(events):
     return shown
 
 
-INIT = {"type": "system", "subtype": "init", "session_id": "s1"}
-SESSION_LINE = [b"\n", b"session_id: s1\n"]
+INIT = {"type": "system", "subtype": "init", "model": "", "session_id": ""}
+SESSION_LINE = [b"Session: s1\n", b"\n", b"session_id: s1\n"]
 
 
 def test_live_turn_shows_each_step_once_and_in_order(monkeypatch, tmp_path):
@@ -756,6 +756,66 @@ def test_live_turn_shows_each_step_once_and_in_order(monkeypatch, tmp_path):
     assert engine.get_composer_state(session.id).first_token_ms is not None
 
 
+# What Hermes v1.0.2 really does: init has a blank session id, and the id comes
+# on stderr shortly after. The call is in state.db just before its event.
+REAL_CLI = """#!{python}
+import json, os, sqlite3, sys, time
+if "--version" in sys.argv:
+    print("Hermes Agent v1.0.2 (2026.9.24)")
+    sys.exit()
+session = "local-" + "ab" * 32
+call = {{"command": "sleep 8; date ."}}
+
+def out(kind, **data):
+    print(json.dumps({{"type": kind, **data, "timestamp": int(time.time() * 1000)}}), flush=True)
+
+out("system", subtype="init", model="", session_id="")
+time.sleep(0.1)
+print("Session: " + session, file=sys.stderr, flush=True)
+with sqlite3.connect("{home}/state.db") as db:
+    db.execute("INSERT INTO messages VALUES (?, ?, NULL, ?)", (session, json.dumps(
+        [{{"id": "call_1", "function": {{"name": "terminal", "arguments": json.dumps(call)}}}}]
+    ), time.time()))
+out("tool_use", name="terminal", tool_call_id="call_1", input=call)
+while not os.path.exists("{home}/tool-may-end"):
+    time.sleep(0.01)
+out("tool_result", name="terminal", tool_call_id="call_1", output="...", duration_ms=8270, is_error=True)
+out("text", text="All ")
+out("text", text="done")
+out("result", session_id=session, exit_code=0, text="All done", tokens={{"input": 1, "output": 2}}, duration_ms=9000)
+print("\\nsession_id: " + session, file=sys.stderr)
+"""
+
+
+def test_tool_card_appears_while_the_tool_runs(monkeypatch, tmp_path):
+    import backend.chat.engine as engine_module
+
+    hermes = tmp_path / "hermes"
+    hermes.write_text(REAL_CLI.format(python=sys.executable, home=tmp_path))
+    hermes.chmod(0o755)
+    _seed_state_db(tmp_path / "state.db", [])
+    monkeypatch.setattr(engine_module.ChatEngine, "_instance", None)
+    monkeypatch.setattr(engine_module.shutil, "which", lambda name: str(hermes))
+    monkeypatch.setattr(
+        engine_module, "default_hermes_dir", lambda *args: str(tmp_path)
+    )
+    engine = engine_module.ChatEngine()
+    session = engine.create_session()
+    streamer = engine.send_message(session.id, "hi")
+
+    try:
+        # The tool is still running: it only ends once its card was seen.
+        started = [streamer._queue.get(timeout=5).data for _ in range(2)][-1]
+        assert started["toolCallId"] == "call_1"
+        assert started["input"] == {"command": "sleep 8; date ."}
+    finally:
+        (tmp_path / "tool-may-end").touch()
+    assert outline(collect_events(streamer, timeout=5)) == [
+        ("end", "call_1"), "All done", "finish",
+    ]
+    assert session.hermes_session_id == "local-" + "ab" * 32
+
+
 @pytest.mark.parametrize(
     "streamed, shown",
     [([], ["42"]), (["Step 42.", "\n"], ["Step 42.\n\n\n42"])],
@@ -799,6 +859,55 @@ def test_streaming_is_only_requested_from_a_cli_that_has_it(
     engine = fresh_engine(monkeypatch, version=version)
     assert engine.is_available()
     assert engine._stream_json is streams
+
+
+def _one_tool_turn(monkeypatch, tmp_path, init, stderr):
+    call = json.dumps([{"id": "a", "function": {"name": "read", "arguments": "{}"}}])
+    _seed_state_db(tmp_path / "state.db", [("s1", call, None, time.time() + 10)])
+    steps = [init, {"type": "tool_use", "name": "read"}, {"type": "text", "text": "Done"}]
+    _, _, events, _ = run_live_turn(monkeypatch, tmp_path, steps, stderr)
+    return outline(events)
+
+
+def test_live_cards_wait_for_a_session_id_that_is_read_late(monkeypatch, tmp_path):
+    def late():
+        time.sleep(0.1)
+        yield from SESSION_LINE
+
+    assert _one_tool_turn(monkeypatch, tmp_path, INIT, late()) == [
+        ("start", "a"), ("end", "a"), "Done", "finish",
+    ]
+
+
+def test_live_cards_use_the_session_id_that_older_versions_send_first(
+    monkeypatch, tmp_path
+):
+    init = {**INIT, "session_id": "s1"}
+    assert _one_tool_turn(monkeypatch, tmp_path, init, [b"session_id: s1\n"]) == [
+        ("start", "a"), ("end", "a"), "Done", "finish",
+    ]
+
+
+def test_cards_come_at_the_end_if_no_session_id_comes_first(monkeypatch, tmp_path):
+    def at_the_end():
+        time.sleep(1.2)
+        yield b"session_id: s1\n"
+
+    assert _one_tool_turn(monkeypatch, tmp_path, INIT, at_the_end()) == [
+        "Done", ("start", "a"), ("end", "a"), "finish",
+    ]
+
+
+def test_other_errors_with_exit_code_2_keep_streaming(monkeypatch, tmp_path):
+    # Hermes 1.0 uses the same exit code for refused sessions and options.
+    error = "Unsupported gateway CLI options: --verbose."
+    result = {"type": "result", "session_id": "", "text": "", "error": error}
+    engine, session, events, commands = run_live_turn(
+        monkeypatch, tmp_path, [INIT, result], [f"Error: {error}\n".encode()], returncode=2
+    )
+    assert events[-1].data["errorText"] == f"CLI error: Error: {error}"  # said once
+    collect_events(engine.send_message(session.id, "again"))
+    assert "--format" in commands[1]
 
 
 def test_downgraded_cli_goes_back_to_plain_output(monkeypatch, tmp_path):

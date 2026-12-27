@@ -37,6 +37,8 @@ _WARNING_RE = re.compile(r"^⚠")
 # First Hermes release whose `chat` command has `--format stream-json`
 _STREAM_JSON_SINCE = (0, 21, 4)
 _VERSION_RE = re.compile(r"Hermes Agent v(\d+)\.(\d+)\.(\d+)")
+# Printed to stderr by Hermes 1.0 once it has opened the session, before the turn starts
+_SESSION_OPENED_RE = re.compile(r"^Session: (\S+)$")
 
 
 def _supports_stream_json(version_output: str) -> bool:
@@ -56,8 +58,10 @@ class _LiveTurn:
     def __init__(self, streamer: "ChatStreamer"):
         self.streamer = streamer
         self.started_at = time.time()
-        self.session_id = ""
+        self.started = False  # the CLI accepted the option and sent its first event
         self.error = ""
+        self._session_id = ""
+        self._session_opened = threading.Event()
         self.sent_rows: set[tuple] = set()
         self.sent_reasoning: set[str] = set()
         self._text: list[str] = []
@@ -76,16 +80,28 @@ class _LiveTurn:
         if kind == "text":
             return self._add_text(str(event.get("text") or ""))
         if kind == "system":
-            self.session_id = str(event.get("session_id") or "")
-        elif kind == "tool_use" and self.session_id:
-            _emit_tool_events(
-                self.streamer, self.session_id, live=self, since=self.started_at
-            )
+            self.started = True
+            self.open_session(str(event.get("session_id") or ""))
+        elif kind == "tool_use":
+            # Hermes 1.0 leaves the id of the first event empty and prints it to
+            # stderr. That comes first, but another thread reads it.
+            if not self._session_opened.wait(timeout=1):
+                self._session_opened.set()  # not coming: do not wait again
+            if self._session_id:
+                _emit_tool_events(
+                    self.streamer, self._session_id, live=self, since=self.started_at
+                )
         elif kind == "tool_result":
             self._finish_tool(event.get("tool_call_id"), event.get("name"))
         elif kind == "result":
             return self._finish(event)
         return False
+
+    def open_session(self, session_id: str) -> None:
+        """Note the session whose rows in state.db belong to this turn."""
+        if session_id:
+            self._session_id = session_id
+            self._session_opened.set()
 
     def _add_text(self, text: str) -> bool:
         if not self._in_text:
@@ -480,8 +496,11 @@ class ChatEngine:
                     for raw in process.stderr:
                         text = raw.decode("utf-8", errors="replace").rstrip("\n")
                         m = _SESSION_ID_RE.match(text.strip())
+                        opened = _SESSION_OPENED_RE.match(text.strip())
                         if m:
                             captured_session_id.append(m.group(1))
+                        elif opened and live:
+                            live.open_session(opened.group(1))
                         elif text.strip():
                             stderr_lines.append(text)
 
@@ -563,11 +582,12 @@ class ChatEngine:
 
                 if live:
                     live.finish_tools()
-                    if live.error:
+                    if live.error and live.error not in stderr_lines:
                         stderr_lines.append(live.error)
-                    if process.returncode == 2 and not live.session_id:
+                    if process.returncode == 2 and not live.started:
                         # Downgraded since the HUD started: the CLI refused the
                         # option before doing anything. Use plain -Q from now on.
+                        # A CLI that knows it sends an event before any other error.
                         self._stream_json = False
 
                 hermes_session_id = (
