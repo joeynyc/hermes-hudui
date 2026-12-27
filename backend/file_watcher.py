@@ -52,8 +52,8 @@ DIR_PATTERNS = {
 CACHE_PREFIXES_BY_DATA_TYPE = {
     "sessions": {"sessions"},
     "patterns": {"patterns"},
-    "config": {"profiles", "providers", "gateway", "model_info"},
-    "profiles": {"profiles", "providers", "gateway", "model_info"},
+    "config": {"providers", "gateway", "model_info"},
+    "profiles": {"providers", "gateway", "model_info"},
     "skills": {"skills"},
     "health": {"providers", "gateway", "model_info", "models_dev_cache"},
     "model-info": {"model_info", "models_dev_cache", "providers"},
@@ -132,13 +132,31 @@ def _should_ignore(path: Path) -> bool:
     return False
 
 
+def _is_caused_by_reading(change: Change, path: str) -> bool:
+    """Whether a SQLite reader, such as the HUD itself, can cause this change.
+
+    Reading a WAL database rewrites its -shm file and can create or remove both
+    side files, which polling also reports as a change of their folder. A real
+    write changes the database itself or leaves data in the -wal file, and any
+    other file added to or removed from a folder is reported by its own name.
+    """
+    if path.endswith(".db-wal"):
+        try:
+            return os.path.getsize(path) == 0
+        except OSError:
+            return True  # removed, after its data went into the database
+    if path.endswith(".db-shm"):
+        return True
+    return change is Change.modified and os.path.isdir(path)
+
+
 class _HermesFilter(DefaultFilter):
     """DefaultFilter that also drops high-churn SQLite files at the watchfiles
     layer, so they don't even generate change events to process."""
 
     def __call__(self, change: Change, path: str) -> bool:
         name = os.path.basename(path)
-        if name in _STATE_DB_NAMES:
+        if name in _STATE_DB_NAMES or _is_caused_by_reading(change, path):
             return False
         return super().__call__(change, path)
 

@@ -147,7 +147,7 @@ export default function ChatPanel() {
         <div className="flex-1 flex flex-col min-w-0">
           {selectedSessionId ? (
             <>
-              <MessageThread messages={messages} isStreaming={isStreaming} onRegenerate={(id) => regenerate({ messageId: id })} />
+              <MessageThread key={selectedSessionId} messages={messages} isStreaming={isStreaming} onRegenerate={(id) => regenerate({ messageId: id })} />
               <ChatDiagnostics
                 model={composerState.model}
                 status={composerState.status}
