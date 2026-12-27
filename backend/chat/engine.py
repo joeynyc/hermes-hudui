@@ -544,15 +544,17 @@ class ChatEngine:
         handled = True
         status = "error"
 
-        def on_sent() -> None:
+        def on_session(hermes_session_id: str) -> None:
             with self._state_lock:
-                if self._update_run_state(
-                    session.id,
-                    run_id,
-                    process_started_at=time.monotonic(),
-                    status="connecting_model",
-                ):
-                    session.hermes_session_id = turn.session_id
+                session.hermes_session_id = hermes_session_id
+
+        def on_sent() -> None:
+            self._update_run_state(
+                session.id,
+                run_id,
+                process_started_at=time.monotonic(),
+                status="connecting_model",
+            )
 
         def note_text() -> None:
             with self._state_lock:
@@ -584,7 +586,7 @@ class ChatEngine:
                 streamer.emit_tool_end(payload["tool_call_id"])
 
         try:
-            end, result = turn.run(content, on_sent, on_event)
+            end, result = turn.run(content, on_session, on_sent, on_event)
             failed = end.get("outcome") != "completed" or result.get("completed") is False
             answer = result.get("final_response") or ""
             if not failed or answer:

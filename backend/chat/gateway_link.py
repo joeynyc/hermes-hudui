@@ -30,6 +30,7 @@ _IDLE_S = 300  # an open connection keeps a gateway running that Hermes started 
 _RETRY_S = 600  # after a refusal, use the command this long before asking again
 _WARM_AGAIN_S = 60
 _ATTACH_TIMEOUT_S = 75  # Hermes gives a gateway 60 s to start
+_SUBMIT_TIMEOUT_S = 10  # then ask again, which is safe, see GatewayTurn._submit
 _MAX_FRAME = 8 * 1024 * 1024  # as Hermes' own clients
 
 # What `hermes chat` passes on from its shell. Hermes filters it again.
@@ -80,7 +81,8 @@ class GatewayLink:
         self._ws: Any = None
         self._ids = iter(range(1, 2**53))
         self._answers: dict[int, queue.Queue] = {}
-        self._events: dict[str, queue.Queue] = {}
+        self._events: dict[queue.Queue, str] = {}  # one per turn, with its session
+        self._membership = threading.Lock()
         self._used = 0.0
         self._refused_at: float | None = None
         self._warmed_at: float | None = None
@@ -182,15 +184,58 @@ class GatewayLink:
         finally:
             self._ws = None
             opened.put(None)
-            for waiting in [*self._answers.values(), *self._events.values()]:
+            for waiting in [*self._answers.values(), *self._events]:
                 waiting.put(None)
 
     def _deliver(self, frame: dict) -> None:
         if "method" not in frame:
             if answer := self._answers.get(frame.get("id")):
                 answer.put(frame)
-        elif events := self._events.get(frame["params"].get("session_id")):
-            events.put(frame["params"])
+        else:
+            for events, session_id in list(self._events.items()):
+                if session_id == frame["params"].get("session_id"):
+                    events.put(frame["params"])
+
+    def open(self, session_id: str | None) -> tuple[dict, queue.Queue]:
+        """Resume or create a session and listen to it."""
+        with self._membership:
+            if session_id:
+                opened = self.call("session.resume", session_id=session_id, omit_messages=True)
+            else:
+                opened = self.call(
+                    "session.create",
+                    request_id=uuid.uuid4().hex,
+                    source="tool",
+                    cwd=os.path.realpath(os.path.expanduser("~")),
+                    row_cwd="",
+                    client_env=_client_env(),
+                )
+            events: queue.Queue = queue.Queue()
+            self._events[events] = opened["session_id"]
+            return opened, events
+
+    def close(self, opened: dict, events: queue.Queue) -> None:
+        """Stop listening, and leave the session if no other turn listens to it.
+
+        Hermes has one subscription per session and connection, so leaving would
+        also cut off a newer turn in the same chat.
+        """
+        with self._membership:
+            self._events.pop(events, None)
+            self._used = time.monotonic()
+            if opened["session_id"] in self._events.values():
+                return
+            try:
+                # The command ends its session on exit as well.
+                self.call(
+                    "session.detach",
+                    timeout=1,
+                    session_id=opened["session_id"],
+                    subscription_id=opened["subscription_id"],
+                    end_reason="cli_close",
+                )
+            except (NotSent, Lost):
+                pass
 
     def call(self, method: str, timeout: float = 30, **params: Any) -> dict:
         """Ask the gateway. NotSent if it refused or was never asked."""
@@ -261,91 +306,108 @@ class GatewayTurn:
     def run(
         self,
         text: str,
+        on_session: Callable[[str], None],
         on_sent: Callable[[], None],
         on_event: Callable[[str, dict], None],
     ) -> tuple[dict, dict]:
         """Send ``text`` and return its final event and saved result.
 
+        ``on_session`` gets the session just before the message is sent to it, so
+        that the chat keeps it even if Hermes' answer is lost.
         Raises NotSent only before the message is sent. After that it is Lost.
         """
         try:
-            return self._run(text, on_sent, on_event)
+            return self._run(text, on_session, on_sent, on_event)
         finally:
             self._over.set()
 
-    def _run(self, text: str, on_sent: Callable, on_event: Callable) -> tuple[dict, dict]:
-        link = self._link
-        link.connect()
+    def _run(
+        self, text: str, on_session: Callable, on_sent: Callable, on_event: Callable
+    ) -> tuple[dict, dict]:
+        self._link.connect()
         try:
-            if self.session_id:
-                opened = link.call(
-                    "session.resume", session_id=self.session_id, omit_messages=True
-                )
-            else:
-                opened = link.call(
-                    "session.create",
-                    request_id=uuid.uuid4().hex,
-                    source="tool",
-                    cwd=os.path.realpath(os.path.expanduser("~")),
-                    row_cwd="",
-                    client_env=_client_env(),
-                )
+            self._opened, self._events = self._link.open(self.session_id)
         except Lost as e:
             raise NotSent(str(e)) from None  # no message was part of that
-        sid = opened["session_id"]
-        events = link._events[sid] = queue.Queue()
         try:
-            if any(turn.get("status") == "unknown" for turn in opened.get("pending", [])):
+            pending = self._opened.get("pending", [])
+            if any(turn.get("status") == "unknown" for turn in pending):
                 raise NotSent("paused")  # the command explains how to go on
             with self._lock:
                 if self._stopped:
                     raise NotSent("stopped")
                 self.sending = True
+                self.session_id = self._opened["session_id"]
+                on_session(self.session_id)
             try:
-                # finite: nobody is there to answer questions, like `hermes chat -q`
-                receipt = link.call(
-                    "prompt.submit",
-                    session_id=sid,
-                    submission_id=uuid.uuid4().hex,
-                    text=text,
-                    finite=True,
-                )
+                receipt = self._submit(text)
             except NotSent as e:
                 return {}, {"error": f"Hermes refused the message: {e}"}
             with self._lock:
-                self.session_id = sid
                 self._admission = receipt.get("admission_id")
                 stopped = self._stopped
             on_sent()
             if stopped:
                 self._cancel()
-            return self._follow(events, on_event)
+            if receipt.get("status") == "terminal":
+                return self._saved()  # it ended while its answer was lost
+            return self._follow(on_event)
+        except Lost:
+            if self._stopped and self._admission:
+                # The request to cancel may be lost as well, and the message still runs.
+                try:
+                    self._reopen()
+                    self._cancel()
+                except NotSent:
+                    pass
+            raise
         finally:
-            link._events.pop(sid, None)
-            link._used = time.monotonic()
-            try:
-                # The command ends its session on exit as well.
-                link.call(
-                    "session.detach",
-                    timeout=1,
-                    session_id=sid,
-                    subscription_id=opened["subscription_id"],
-                    end_reason="cli_close",
-                )
-            except (NotSent, Lost):
-                pass
+            self._link.close(self._opened, self._events)
 
-    def _follow(self, events: queue.Queue, on_event: Callable) -> tuple[dict, dict]:
+    def _submit(self, text: str) -> dict:
+        """Hand over the message and return Hermes' receipt for it.
+
+        Hermes runs a ``submission_id`` once and answers a repeat with the receipt
+        it already has. So if the answer is lost, asking again is safe, and it is the
+        only way to learn the name by which the message can be cancelled.
+        """
+        message = {
+            "session_id": self.session_id,
+            "submission_id": uuid.uuid4().hex,
+            "text": text,
+            # nobody is there to answer questions, like `hermes chat -q`
+            "finite": True,
+        }
+        try:
+            return self._link.call("prompt.submit", timeout=_SUBMIT_TIMEOUT_S, **message)
+        except Lost:
+            try:
+                self._reopen()
+                return self._link.call("prompt.submit", **message)
+            except NotSent as e:
+                raise Lost(str(e)) from None
+
+    def _reopen(self) -> None:
+        """Listen to the session anew, over a new connection if the old one is gone."""
+        self._link.connect()
+        before = self._opened, self._events
+        self._opened, self._events = self._link.open(self.session_id)
+        self._link.close(*before)
+
+    def _saved(self) -> tuple[dict, dict]:
+        while (receipt := self._receipt())["status"] != "terminal":
+            time.sleep(1)
+        return {"outcome": receipt.get("outcome")}, receipt.get("result") or {}
+
+    def _follow(self, on_event: Callable) -> tuple[dict, dict]:
         while True:
-            event = events.get()
+            event = self._events.get()
             if event is None:
                 raise Lost("disconnected")
             kind, payload = event.get("type"), event.get("payload") or {}
             if kind == "session.replay_gap":
                 # The HUD fell behind and gets no more events; the result is saved.
-                while (receipt := self._receipt())["status"] != "terminal":
-                    time.sleep(1)
-                return {"outcome": receipt.get("outcome")}, receipt.get("result") or {}
+                return self._saved()
             # A message cancelled in the queue carries its id only in the payload.
             admission = event.get("admission_id") or payload.get("admission_id")
             if admission != self._admission:

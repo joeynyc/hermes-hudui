@@ -12,10 +12,12 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,7 @@ class FakeGateway:
         self.pending = []
         self.sessions = {}
         self.receipts = {}
+        self.submissions = {}  # submission_id -> the message it became
         self.sockets = []
         self._tickets = set()
         self.server = serve(
@@ -97,6 +100,8 @@ class FakeGateway:
                 reply = {"result": self._answer(ws, method, params)}
             if reply["result" if "result" in reply else "error"] is not None:
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": frame["id"], **reply}))
+                if method == "prompt.submit" and "result" in reply:
+                    self.turn.confirmed.set()
 
     def _answer(self, ws, method, params):
         if method == "runtime.describe":
@@ -113,15 +118,22 @@ class FakeGateway:
             return {"session_id": sid, "subscription_id": "sub", "pending": self.pending}
         if method == "prompt.submit":
             assert set(params) == SUBMIT and params["finite"] is True
+            if known := self.submissions.get(params["submission_id"]):
+                return {"admission_id": known.id, "status": self.receipts[known.id]["status"]}
             turn = FakeTurn(self, ws, params, f"a{len(self.receipts) + 1}")
             self.receipts[turn.id] = {"status": "started"}
+            self.submissions[params["submission_id"]] = turn
             self.turn = turn
             threading.Thread(target=turn.run, daemon=True).start()
             return {"admission_id": turn.id, "status": "queued"}
         if method == "prompt.receipt":
             return self.receipts[params["admission_id"]]
+        if method == "session.detach":
+            self.sessions[params["session_id"]] = None  # one subscription per session
         if method == "prompt.cancel":
-            self.turn.cancelled.set()
+            for turn in self.submissions.values():
+                if turn.id == params["admission_id"]:
+                    turn.cancelled.set()
         if method in ("approval.respond", "clarify.respond"):
             self.turn.answers.put(params)
         return {}
@@ -134,6 +146,7 @@ class FakeTurn:
     def __init__(self, gateway, ws, params, admission_id):
         self.gateway, self.ws, self.id = gateway, ws, admission_id
         self.sid, self.text = params["session_id"], params["text"]
+        self.confirmed = threading.Event()
         self.cancelled = threading.Event()
         self.answers = queue.Queue()
 
@@ -146,7 +159,9 @@ class FakeTurn:
         }
         if admission is not None:
             params["admission_id"] = self.id if admission is ... else admission
-        self.ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": params}))
+        if ws := self.gateway.sessions[self.sid]:
+            with suppress(ConnectionClosed):  # Hermes works on without its clients
+                ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": params}))
 
     def say(self, *parts):
         for text in parts:
@@ -389,6 +404,7 @@ def test_chat_with_its_own_model_or_profile_uses_the_command(chat):
 
 
 def lose_connection(turn):
+    assert turn.confirmed.wait(5)
     turn.say("half")
     turn.ws.close()
 
@@ -424,6 +440,124 @@ def test_unanswered_submit_is_not_sent_again(chat, monkeypatch):
     )
     assert "lost" in send(chat)[-1][1]
     assert not chat.gateway.popened
+
+
+def lose_submits(chat, monkeypatch, how, times=1):
+    """Lose Hermes' answer to the first ``times`` attempts to send a message."""
+    import backend.chat.gateway_link as link_module
+
+    answer, left = chat.gateway._answer, iter(range(times))
+    if how == "silent":
+        monkeypatch.setattr(link_module, "_SUBMIT_TIMEOUT_S", 0.2)
+
+    def lossy(ws, method, params):
+        if method != "prompt.submit" or next(left, None) is None:
+            return answer(ws, method, params)
+        if how != "never arrived":
+            answer(ws, method, params)
+        if how != "silent":
+            ws.close()
+        return None
+
+    monkeypatch.setattr(chat.gateway, "_answer", lossy)
+
+
+@pytest.mark.parametrize("how", ["accepted", "never arrived", "silent"])
+@pytest.mark.parametrize("ends", ["before the retry", "after the retry"])
+def test_message_survives_a_lost_answer_and_runs_once(chat, monkeypatch, how, ends):
+    def script(turn):
+        if ends == "after the retry":
+            wait_for(lambda: len(chat.gateway.sent("prompt.submit")) == 2)
+            time.sleep(0.1)
+        return DONE
+
+    chat.gateway.script = script
+    lose_submits(chat, monkeypatch, how)
+    assert send(chat) == ["the answer", "finish"]
+    assert len({p["submission_id"] for p in chat.gateway.sent("prompt.submit")}) == 1
+    assert len(chat.gateway.submissions) == 1
+    assert not chat.gateway.popened
+
+
+def test_chat_keeps_its_session_if_hermes_never_confirms(chat, monkeypatch):
+    lose_submits(chat, monkeypatch, "accepted", times=2)
+    assert "lost" in send(chat)[-1][1]
+    assert send(chat, "again") == ["the answer", "finish"]
+    assert len(chat.gateway.sent("session.create")) == 1
+    assert chat.gateway.sent("prompt.submit")[-1]["session_id"] == "local-1"
+
+
+@pytest.mark.parametrize("how", ["accepted", "silent"])
+def test_stop_reaches_a_message_whose_answer_was_lost(chat, monkeypatch, how):
+    release, connect = threading.Event(), chat.link.connect
+    chat.gateway.script = cancelled_while_running
+    lose_submits(chat, monkeypatch, how)
+
+    def slow_reconnect():
+        if chat.gateway.submissions:
+            assert release.wait(5)
+        connect()
+
+    monkeypatch.setattr(chat.link, "connect", slow_reconnect)
+    chat.engine.send_message(chat.session.id, "hi")
+    wait_for(lambda: chat.gateway.submissions)
+    turn = chat.engine._processes[chat.session.id]
+    turn.terminate()
+    release.set()
+    wait_for(lambda: turn.poll() == 0)
+    assert chat.gateway.sent("prompt.cancel") == [{"session_id": "local-1", "admission_id": "a1"}]
+    assert len(chat.gateway.submissions) == 1
+
+
+def test_stop_reaches_hermes_after_the_connection_dropped(chat, monkeypatch):
+    chat.gateway.script = cancelled_while_running
+    answer = chat.gateway._answer
+
+    def lossy(ws, method, params):
+        if method == "prompt.cancel" and len(chat.gateway.sent(method)) == 1:
+            return ws.close()
+        return answer(ws, method, params)
+
+    monkeypatch.setattr(chat.gateway, "_answer", lossy)
+    chat.engine.send_message(chat.session.id, "hi")
+    wait_for(lambda: chat.gateway.submissions)
+    turn = chat.engine._processes[chat.session.id]
+    wait_for(lambda: turn._admission)
+    chat.engine.cancel_stream(chat.session.id)
+    assert chat.gateway.turn.cancelled.wait(5)
+    wait_for(lambda: turn.poll() == 0)
+
+
+def test_new_message_is_answered_while_a_stopped_one_still_ends(chat):
+    first_may_end, first_ended = threading.Event(), threading.Event()
+
+    def first(turn):
+        assert turn.cancelled.wait(5) and first_may_end.wait(5)
+        return {"outcome": "cancelled", "text": ""}
+
+    def second(turn):
+        first_may_end.set()
+        assert first_ended.wait(5)
+        time.sleep(0.1)  # the first turn has left by now
+        turn.say("the ", "answer")
+        return DONE
+
+    scripts = {"one": first, "two": second}
+    chat.gateway.script = lambda turn: scripts[turn.text](turn)
+    chat.engine.send_message(chat.session.id, "one")
+    wait_for(lambda: chat.gateway.submissions)
+    turn = chat.engine._processes[chat.session.id]
+    wait_for(lambda: turn._admission)
+    stop = threading.Thread(target=chat.engine.cancel_stream, args=(chat.session.id,))
+    stop.start()
+    threading.Thread(target=lambda: turn.wait(5) or first_ended.set()).start()
+    wait_for(lambda: chat.session.id not in chat.engine._processes)
+    shown = []
+    reader = threading.Thread(target=lambda: shown.extend(send(chat, "two")), daemon=True)
+    reader.start()
+    reader.join(8)
+    stop.join()
+    assert shown == ["the answer", "finish"]
 
 
 def test_unreadable_answer_to_submit_is_not_sent_again(chat, monkeypatch):
