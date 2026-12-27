@@ -52,8 +52,8 @@ DIR_PATTERNS = {
 CACHE_PREFIXES_BY_DATA_TYPE = {
     "sessions": {"sessions"},
     "patterns": {"patterns"},
-    "config": {"profiles", "providers", "gateway", "model_info"},
-    "profiles": {"profiles", "providers", "gateway", "model_info"},
+    "config": {"providers", "gateway", "model_info"},
+    "profiles": {"providers", "gateway", "model_info"},
     "skills": {"skills"},
     "health": {"providers", "gateway", "model_info", "models_dev_cache"},
     "model-info": {"model_info", "models_dev_cache", "providers"},
