@@ -150,6 +150,7 @@ class _Memo(NamedTuple):
     created: float
     total: int  # messages
     last_row: tuple | None
+    revisions: dict[str, int]  # edits per session, as counted by Hermes
     facts: dict[str, _SessionFacts]
 
 
@@ -204,17 +205,29 @@ def _read_facts(
 
 
 def _message_facts(conn: sqlite3.Connection, source: tuple) -> dict[str, _SessionFacts]:
-    """Facts per session, reading only the sessions with new messages if possible.
+    """Facts per session, reading only the sessions that changed if possible.
 
-    Hermes adds messages, deletes them and rewrites their text, which is not
-    kept here. It never edits their role, time or tool calls in place; anything
-    else that does is noticed after MEMO_MAX_AGE.
+    Hermes edits messages in place, tool calls included. Since 0.22.3 a trigger
+    counts those edits per session; without it everything is read every time.
     """
     global _memo
     with _memo_lock:
-        now = time.monotonic()
-        added = None
-        if _memo and _memo.source == source and now - _memo.created < MEMO_MAX_AGE:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master"
+            " WHERE type = 'trigger' AND name = 'messages_transcript_revision_update'"
+        ).fetchone():
+            _memo = None
+            return _read_facts(conn)
+
+        # Before the messages: what changes from here on is read again next time
+        revisions = dict(
+            conn.execute(
+                "SELECT id, transcript_revision FROM sessions WHERE transcript_revision > 0"
+            )
+        )
+        created = time.monotonic()
+        facts = None
+        if _memo and _memo.source == source and created - _memo.created < MEMO_MAX_AGE:
             last_id = _memo.last_row[0] if _memo.last_row else 0
             if _message_row(conn, last_id) == _memo.last_row:  # else an older copy was restored
                 # NOT INDEXED: walk the few new rows, not the whole session index
@@ -224,22 +237,17 @@ def _message_facts(conn: sqlite3.Connection, source: tuple) -> dict[str, _Sessio
                     (last_id,),
                 ).fetchall()
                 total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                if total != _memo.total + sum(row[1] for row in added):
-                    added = None  # messages were deleted
-                elif any(row[0] is None for row in added):
-                    added = None  # IN (...) never matches NULL, which old schemas allow
-        if added is None:
-            created = now
+                if total == _memo.total + sum(row[1] for row in added):  # else some were deleted
+                    created = _memo.created
+                    last_id = max((row[2] for row in added), default=last_id)
+                    changed = {row[0] for row in added}
+                    changed.update(sid for sid, _ in revisions.items() ^ _memo.revisions.items())
+                    facts = {sid: f for sid, f in _memo.facts.items() if sid not in changed}
+                    facts.update(_read_facts(conn, list(changed)))
+        if facts is None:
             total, last_id = conn.execute("SELECT COUNT(*), MAX(rowid) FROM messages").fetchone()
             facts = _read_facts(conn)
-        else:
-            created = _memo.created
-            last_id = max((row[2] for row in added), default=last_id)
-            facts = _memo.facts
-            if added:
-                facts = facts | _read_facts(conn, [row[0] for row in added])
-        # Messages written since the count are simply read again next time
-        _memo = _Memo(source, created, total, _message_row(conn, last_id), facts)
+        _memo = _Memo(source, created, total, _message_row(conn, last_id), revisions, facts)
         return facts
 
 

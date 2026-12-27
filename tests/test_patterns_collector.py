@@ -14,7 +14,23 @@ def _fresh_memo():
     patterns.clear_memo()
 
 
-def _make_db(path: Path, sessions: int = 6) -> sqlite3.Connection:
+_ADD_SESSION = (
+    "INSERT INTO sessions (id, title, started_at, message_count, tool_call_count)"
+    " VALUES (?, ?, ?, 0, 0)"
+)
+_TRACK_EDITS = """
+    ALTER TABLE sessions ADD COLUMN transcript_revision INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_transcript_revision_update
+    AFTER UPDATE OF role, content, tool_calls ON messages
+    BEGIN
+        UPDATE sessions SET transcript_revision = transcript_revision + 1
+        WHERE id = new.session_id;
+    END;
+"""
+
+
+def _make_db(path: Path, sessions: int = 6, tracks_edits: bool = True) -> sqlite3.Connection:
+    """A Hermes database; before 0.22.3 it did not track edits of messages."""
     conn = sqlite3.connect(path)
     conn.executescript(
         """
@@ -29,21 +45,24 @@ def _make_db(path: Path, sessions: int = 6) -> sqlite3.Connection:
         CREATE INDEX idx_messages_session ON messages(session_id, timestamp);
         """
     )
+    if tracks_edits:
+        conn.executescript(_TRACK_EDITS)
     for n in range(sessions):
-        conn.execute(
-            "INSERT INTO sessions VALUES (?, ?, ?, 0, 0)", (f"s{n}", f"title {n}", 1000.0 + n)
-        )
+        conn.execute(_ADD_SESSION, (f"s{n}", f"title {n}", 1000.0 + n))
         _add_turn(conn, f"s{n}", "fix the bug", "abc")
     conn.commit()
     return conn
 
 
+def _calls(tools: str) -> str:
+    return json.dumps([{"function": {"name": name}} for name in tools])
+
+
 def _add_turn(conn: sqlite3.Connection, sid: str, prompt: str, tools: str) -> None:
-    calls = json.dumps([{"function": {"name": name}} for name in tools])
     conn.executemany(
         "INSERT INTO messages (session_id, role, content, tool_calls, timestamp)"
         " VALUES (?, ?, ?, ?, 5)",
-        [(sid, "user", prompt, None), (sid, "assistant", "", calls)],
+        [(sid, "user", prompt, None), (sid, "assistant", "", _calls(tools))],
     )
     conn.execute("UPDATE sessions SET message_count = message_count + 2 WHERE id = ?", (sid,))
     conn.commit()
@@ -57,9 +76,10 @@ def _from_scratch(path: Path) -> patterns.PatternsState:
         patterns._memo = kept
 
 
-def test_patterns_follow_every_kind_of_change(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tracks_edits", [True, False])
+def test_patterns_follow_every_kind_of_change(tmp_path: Path, tracks_edits: bool) -> None:
     db = tmp_path / "state.db"
-    conn = _make_db(db)
+    conn = _make_db(db, tracks_edits=tracks_edits)
     backup = sqlite3.connect(":memory:")
     conn.backup(backup)
 
@@ -69,15 +89,23 @@ def test_patterns_follow_every_kind_of_change(tmp_path: Path) -> None:
         for _ in range(3):
             _add_turn(conn, "s5", "deploy", "xyz")
 
+    def edit_tools(sid: str, calls: str | None) -> None:
+        conn.execute(
+            "UPDATE messages SET tool_calls = ? WHERE role = 'assistant' AND session_id = ?",
+            (calls, sid),
+        )
+
     def replace_file() -> None:
-        _make_db(tmp_path / "other.db", sessions=2).close()
+        _make_db(tmp_path / "other.db", sessions=2, tracks_edits=tracks_edits).close()
         os.replace(tmp_path / "other.db", db)
 
     changes = [
         lambda: _add_turn(conn, "s1", "explain", "abca"),
         lambda: conn.execute("UPDATE sessions SET title = 'refactor' WHERE id = 's2'"),
-        lambda: conn.execute("INSERT INTO sessions VALUES ('new', 'docs', 1.0, 0, 0)"),
+        lambda: conn.execute(_ADD_SESSION, ("new", "docs", 1.0)),
         lambda: conn.execute("UPDATE messages SET content = 'edited' WHERE id <= 3"),
+        lambda: edit_tools("s5", _calls("xyzxyz")),
+        lambda: edit_tools("s4", None),
         lambda: conn.execute("DELETE FROM messages WHERE id = 1"),
         lambda: conn.execute("DELETE FROM messages WHERE session_id = 's3'"),
         lambda: conn.execute("DELETE FROM sessions WHERE id IN ('s3', 's4')"),
@@ -107,32 +135,60 @@ def test_patterns_reads_only_changed_sessions(tmp_path: Path, monkeypatch) -> No
     patterns._do_collect_patterns(str(db))
     _add_turn(conn, "s2", "deploy", "abc")
     patterns._do_collect_patterns(str(db))
+    conn.execute("UPDATE messages SET tool_calls = '[]' WHERE id = 2")
+    conn.commit()
+    patterns._do_collect_patterns(str(db))
 
-    assert reads == [None, ["s2"]]
+    assert reads == [None, ["s2"], ["s0"]]
 
 
-def test_patterns_rewritten_prompt_shows_on_next_read(tmp_path: Path) -> None:
-    # Hermes rewrites prompts in place, also in sessions without new messages
+@pytest.mark.parametrize("tracks_edits", [True, False])
+def test_patterns_edited_messages_show_on_next_read(tmp_path: Path, tracks_edits: bool) -> None:
+    # Hermes rewrites prompts and tool calls in place, also in old sessions
     db = tmp_path / "state.db"
-    conn = _make_db(db)
+    conn = _make_db(db, tracks_edits=tracks_edits)
     patterns._do_collect_patterns(str(db))
 
     conn.execute("UPDATE messages SET content = 'deploy it' WHERE role = 'user'")
     conn.commit()
-
     state = patterns._do_collect_patterns(str(db))
     assert [(p.pattern, p.count) for p in state.repeated_prompts] == [("deploy it", 6)]
     assert [c.label for c in state.clusters] == ["config/ops"]
 
+    conn.execute("UPDATE messages SET tool_calls = ? WHERE id = 2", (_calls("xyz"),))
+    conn.commit()
+    state = patterns._do_collect_patterns(str(db))
+    assert [(w.tool_sequence, w.count) for w in state.tool_workflows] == [
+        (list("abc"), 5),
+        (list("xyz"), 1),
+    ]
+
+
+def test_patterns_edit_is_not_hidden_by_a_deleted_session(tmp_path: Path) -> None:
+    # The number of edits in all sessions together stays the same here
+    db = tmp_path / "state.db"
+    conn = _make_db(db, sessions=1)
+    conn.execute(_ADD_SESSION, ("empty", "old", 1.0))
+    conn.execute("UPDATE sessions SET transcript_revision = 1 WHERE id = 'empty'")
+    conn.commit()
+    patterns._do_collect_patterns(str(db))
+
+    conn.execute("DELETE FROM sessions WHERE id = 'empty'")
+    conn.execute("UPDATE messages SET tool_calls = ? WHERE id = 2", (_calls("xyz"),))
+    conn.commit()
+
+    state = patterns._do_collect_patterns(str(db))
+    assert [w.tool_sequence for w in state.tool_workflows] == [list("xyz")]
+
 
 @pytest.mark.parametrize("reread", ["clear cache", "max age"])
 def test_patterns_everything_is_read_again(tmp_path: Path, reread: str) -> None:
-    # Hermes never edits tool calls in place, so only these reveal such an edit
     db = tmp_path / "state.db"
     conn = _make_db(db)
     patterns._do_collect_patterns(str(db))
-    calls = json.dumps([{"function": {"name": name}} for name in "xyz"])
-    conn.execute("UPDATE messages SET tool_calls = ? WHERE role = 'assistant'", (calls,))
+    # An edit that is not counted, as if made by another program
+    conn.execute("UPDATE messages SET tool_calls = ? WHERE id % 2 = 0", (_calls("xyz"),))
+    conn.execute("UPDATE sessions SET transcript_revision = 0")
     conn.commit()
 
     if reread == "clear cache":
@@ -170,7 +226,7 @@ def test_patterns_ties_keep_session_order(tmp_path: Path) -> None:
     db = tmp_path / "state.db"
     conn = _make_db(db, sessions=0)
     for sid, started, tools in (("b", 3.0, "xyz"), ("c", 2.0, "pqr"), ("a", 1.0, "mno")):
-        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, 0, 0)", (sid, f"fix {sid}", started))
+        conn.execute(_ADD_SESSION, (sid, f"fix {sid}", started))
         _add_turn(conn, sid, "fix it", tools)
 
     state = patterns._do_collect_patterns(str(db))
@@ -184,7 +240,7 @@ def test_patterns_accept_null_session_ids(tmp_path: Path) -> None:
     # Old schemas allow them; they must neither raise nor vanish on the second,
     # incremental read
     path = tmp_path / "state.db"
-    conn = _make_db(path, sessions=1)
+    conn = _make_db(path, sessions=1, tracks_edits=False)
     conn.executescript(
         """
         ALTER TABLE messages RENAME TO strict;
