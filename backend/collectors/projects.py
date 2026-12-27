@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 from .utils import default_hermes_dir, default_projects_dir
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -125,6 +127,68 @@ def _run_git(repo_path: str, args: list[str]) -> str:
         return ""
 
 
+# Files that can change how many commits git counts from the same commit, or
+# whether it does: shallow clones, grafts and replace refs, wherever refs are kept.
+_HISTORY_FILES = (
+    "shallow", "info/grafts", "refs/replace", "packed-refs", "reftable/tables.list", "config",
+)
+
+
+def _history_state(repo: Path) -> tuple | None:
+    """Return a value that changes with _HISTORY_FILES, or None if they are not found."""
+    git_dir = repo / ".git"
+    try:
+        if git_dir.is_file():  # worktree or submodule
+            link = os.fsdecode(git_dir.read_bytes())
+            git_dir = repo / link.removeprefix("gitdir:").strip()
+        if not (git_dir / "HEAD").exists():
+            return None  # broken, so git uses a repository further up, if any
+        if (git_dir / "commondir").is_file():
+            git_dir /= os.fsdecode((git_dir / "commondir").read_bytes()).strip()
+        if not (git_dir / "objects").is_dir() or not (git_dir / "refs").is_dir():
+            return None
+    except OSError:
+        return None
+
+    state = []
+    for name in _HISTORY_FILES:
+        try:
+            st = os.stat(git_dir / name)
+            state.append((st.st_ino, st.st_size, st.st_ctime_ns))
+        except OSError:
+            state.append(None)
+    return tuple(state)
+
+
+# Repository path -> (history state, commit, number of commits up to it)
+_commit_counts: dict[str, tuple[tuple, str, int]] = {}
+_MAX_COMMIT_COUNTS = 1024
+
+
+def _count_commits(repo: Path, commit: str) -> int:
+    """Count the commits up to ``commit``: all once, then only what a new commit changes."""
+    path = str(repo)
+    state = _history_state(repo)
+    known_state, known_commit, count = _commit_counts.get(path, (None, "", 0))
+    if state and state == known_state:
+        if commit == known_commit:
+            return count
+        changed = _run_git(
+            path, ["rev-list", "--left-right", "--count", f"{known_commit}...{commit}"]
+        ).split()
+    else:
+        changed = []
+    if changed:
+        count += int(changed[1]) - int(changed[0])
+    else:  # not counted before, or the known commit is gone
+        count = int(_run_git(path, ["rev-list", "--count", commit]))  # ValueError if it failed
+    if state:
+        if len(_commit_counts) >= _MAX_COMMIT_COUNTS:
+            _commit_counts.clear()
+        _commit_counts[path] = (state, commit, count)
+    return count
+
+
 def _detect_languages(path: Path) -> list[str]:
     """Quick heuristic language detection from file extensions."""
     langs = set()
@@ -170,7 +234,8 @@ def _enrich_git(proj: ProjectInfo, item: Path) -> None:
     if not proj.is_git:
         return
     proj.branch = _run_git(str(item), ["branch", "--show-current"]) or "HEAD"
-    log_output = _run_git(str(item), ["log", "-1", "--format=%ar|%s|%ct"])
+    log_output = _run_git(str(item), ["log", "-1", "--format=%ar|%s|%ct|%H"])
+    log_output, _, commit = log_output.rpartition("|")
     if log_output and "|" in log_output:
         parts = log_output.split("|", 2)
         proj.last_commit_ago = parts[0]
@@ -181,11 +246,18 @@ def _enrich_git(proj: ProjectInfo, item: Path) -> None:
             pass
     status = _run_git(str(item), ["status", "--porcelain"])
     proj.dirty_files = len([line for line in status.split("\n") if line.strip()]) if status else 0
-    count = _run_git(str(item), ["rev-list", "--count", "HEAD"])
-    try:
-        proj.total_commits = int(count)
-    except ValueError:
-        pass
+    if commit:
+        try:
+            proj.total_commits = _count_commits(item, commit)
+        except ValueError:
+            pass
+
+
+def _enrich_all(found: list[tuple[ProjectInfo, Path]]) -> None:
+    """Fill the badges of several folders at once, so a slow one does not hold up the rest."""
+    if found:
+        with ThreadPoolExecutor(max_workers=min(len(found), 4)) as pool:
+            list(pool.map(_enrich_git, *zip(*found)))
 
 
 def _collect_agent_projects(hermes_dir: str) -> list[ProjectInfo]:
@@ -217,6 +289,7 @@ def _collect_agent_projects(hermes_dir: str) -> list[ProjectInfo]:
         return []
 
     projects: list[ProjectInfo] = []
+    found: list[tuple[ProjectInfo, Path]] = []
     for row in rows:
         paths = folders.get(str(row["id"]), [])
         primary = row["primary_path"] or (paths[0] if paths else "")
@@ -231,13 +304,14 @@ def _collect_agent_projects(hermes_dir: str) -> list[ProjectInfo]:
             archived=bool(row["archived"]),
         )
         if primary and Path(primary).exists():
-            _enrich_git(proj, Path(primary))
+            found.append((proj, Path(primary)))
         elif row["created_at"]:
             try:
                 proj.last_modified = datetime.fromtimestamp(float(row["created_at"]))
             except (TypeError, ValueError, OSError):
                 pass
         projects.append(proj)
+    _enrich_all(found)
     return projects
 
 
@@ -257,7 +331,7 @@ def collect_projects(
     if not projects_path.exists():
         return ProjectsState(projects_dir=projects_dir)
 
-    projects: list[ProjectInfo] = []
+    found: list[tuple[ProjectInfo, Path]] = []
 
     for item in sorted(projects_path.iterdir()):
         if not item.is_dir():
@@ -266,7 +340,7 @@ def collect_projects(
             continue
 
         proj = ProjectInfo(name=item.name, path=str(item), source="folder")
-        _enrich_git(proj, item)
-        projects.append(proj)
+        found.append((proj, item))
 
-    return ProjectsState(projects=projects, projects_dir=projects_dir)
+    _enrich_all(found)
+    return ProjectsState(projects=[proj for proj, _ in found], projects_dir=projects_dir)
