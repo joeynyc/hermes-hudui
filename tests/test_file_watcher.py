@@ -26,7 +26,7 @@ from backend.collectors.projects import _collect_agent_projects
 
 
 def _broadcasts(monkeypatch, *writes: tuple[float, str]) -> list[tuple[float, set[str]]]:
-    """Send (time, file) writes through the throttle; return (time, data types)."""
+    """Send (time, files) writes through the throttle; return (time, data types)."""
     now = 0.0
     sent = []
 
@@ -41,11 +41,11 @@ def _broadcasts(monkeypatch, *writes: tuple[float, str]) -> list[tuple[float, se
         nonlocal now
         watcher = FileWatcherService("/hermes")
         monkeypatch.setattr(watcher, "_handle_changes", record)
-        for now, name in writes:
-            path = Path("/hermes") / name
-            types = _detect_change_type(path)
-            kept = dict.fromkeys(types, path) if _is_kept(path, types) else {}
-            await watcher._throttle(set(types), [path], kept)
+        for now, names in writes:
+            paths = [Path("/hermes") / name for name in names.split()]
+            types = {path: _detect_change_type(path) for path in paths}
+            kept = {dt: path for path in paths if _is_kept(path, types[path]) for dt in types[path]}
+            await watcher._throttle(set().union(*types.values()), paths, kept)
         if watcher._held_task:
             await watcher._held_task
 
@@ -69,6 +69,15 @@ def test_held_change_does_not_wait_for_other_data_types(monkeypatch) -> None:
     assert _broadcasts(monkeypatch, *writes) == [
         (0.0, {"cron"}), (1.0, {"cron"}), (3.0, {"skills"}), (5.0, {"cron"}),
     ]
+
+
+def test_changes_along_with_other_data_types_do_not_add_up(monkeypatch) -> None:
+    cron = "cron/jobs.json"
+    writes = [
+        (0.0, cron), (1.0, f"{cron} skills/a/SKILL.md"), (2.0, f"{cron} memories/MEMORY.md"),
+        (3.0, cron),
+    ]
+    assert _broadcasts(monkeypatch, *writes)[-1] == (7.0, {"cron"})
 
 
 def test_files_agents_write_all_the_time_are_not_announced_late(monkeypatch) -> None:
