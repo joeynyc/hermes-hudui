@@ -127,9 +127,9 @@ def test_patterns_reads_only_changed_sessions(tmp_path: Path, monkeypatch) -> No
     reads = []
     read_facts = patterns._read_facts
 
-    def spy(conn, only=None):
+    def spy(conn, last_id, only=None):
         reads.append(only)
-        return read_facts(conn, only)
+        return read_facts(conn, last_id, only)
 
     monkeypatch.setattr(patterns, "_read_facts", spy)
     patterns._do_collect_patterns(str(db))
@@ -220,6 +220,78 @@ def test_patterns_does_not_block_writers_between_queries(tmp_path: Path, monkeyp
 
     assert written
     assert patterns._do_collect_patterns(str(db)) == _from_scratch(db)
+
+
+def test_patterns_full_read_lets_writers_in_without_wal(tmp_path: Path, monkeypatch) -> None:
+    db = tmp_path / "state.db"
+    _make_db(db).close()
+    writer = sqlite3.connect(db, timeout=0)
+    monkeypatch.setattr(patterns, "SESSIONS_PER_READ", 2)
+    loads = json.loads
+    written = []
+
+    def write_meanwhile(text):
+        if len(written) < 4:
+            # Raises "database is locked" if the whole read is one query
+            _add_turn(writer, f"s{5 - len(written)}", "deploy", "xyz")
+            writer.execute("UPDATE messages SET tool_calls = '[]' WHERE id = 2")
+            writer.commit()
+            written.append(True)
+        return loads(text)
+
+    monkeypatch.setattr(patterns.json, "loads", write_meanwhile)
+    patterns._do_collect_patterns(str(db))
+    monkeypatch.undo()
+
+    assert len(written) == 4
+    assert patterns._do_collect_patterns(str(db)) == _from_scratch(db)
+
+
+def test_patterns_forget_a_message_that_existed_only_during_a_read(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db = tmp_path / "state.db"
+    conn = _make_db(db)
+    read_facts = patterns._read_facts
+
+    def spy(*args):
+        _add_turn(conn, "s0", "deploy", "xyz")
+        facts = read_facts(*args)
+        conn.execute("DELETE FROM messages WHERE id > 12")
+        conn.commit()
+        return facts
+
+    monkeypatch.setattr(patterns, "_read_facts", spy)
+    patterns._do_collect_patterns(str(db))
+    monkeypatch.undo()
+
+    assert patterns._do_collect_patterns(str(db)) == _from_scratch(db)
+
+
+@pytest.mark.parametrize("has_index", [True, False])
+def test_patterns_read_in_steps_equals_one_read(
+    tmp_path: Path, monkeypatch, has_index: bool
+) -> None:
+    db = tmp_path / "state.db"
+    conn = _make_db(db, sessions=7, tracks_edits=False)
+    conn.executescript(
+        """
+        ALTER TABLE messages RENAME TO strict;
+        DROP INDEX idx_messages_session;
+        CREATE TABLE messages AS SELECT * FROM strict;
+        """
+    )
+    if has_index:
+        conn.execute("CREATE INDEX idx_messages_session ON messages(session_id, timestamp)")
+    # Without a session row, before, between and after the others
+    for sid in (None, "", "a", "s3x", "zz"):
+        _add_turn(conn, sid, "deploy", "xyz")
+    monkeypatch.setattr(patterns, "SESSIONS_PER_READ", 2)
+    in_steps = patterns._do_collect_patterns(str(db))
+    conn.execute("PRAGMA journal_mode = WAL")
+
+    assert in_steps.total_user_messages == 12
+    assert in_steps == patterns._do_collect_patterns(str(db))
 
 
 def test_patterns_ties_keep_session_order(tmp_path: Path) -> None:
