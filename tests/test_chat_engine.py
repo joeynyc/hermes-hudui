@@ -163,6 +163,28 @@ def test_composer_state_uses_configured_model_when_session_model_is_empty(
     assert engine.get_composer_state(session.id).model == "gpt-5.5"
 
 
+def test_restored_session_keeps_its_id_and_never_replaces_a_live_one(monkeypatch):
+    engine = fresh_engine(monkeypatch)
+
+    restored = engine.create_session(session_id="1a2b3c4d")
+    assert (restored.id, restored.title) == ("1a2b3c4d", "Chat 1a2b3c4d")
+
+    # A second tab restoring the same chat must not reset its Hermes session.
+    restored.hermes_session_id = "hermes-kept"
+    assert engine.create_session(session_id="1a2b3c4d") is restored
+    assert engine.list_sessions() == [restored]
+
+
+@pytest.mark.parametrize("bad_id", ["", "../x", "a b", "x" * 65])
+def test_restored_session_id_must_be_plain(bad_id):
+    from pydantic import ValidationError
+
+    from backend.api.chat import CreateSessionRequest
+
+    with pytest.raises(ValidationError):
+        CreateSessionRequest(id=bad_id)
+
+
 def test_nonzero_process_without_stderr_emits_error(monkeypatch):
     engine = fresh_engine(monkeypatch)
     session = engine.create_session()
