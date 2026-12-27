@@ -56,7 +56,7 @@ export default function MessageThread({ messages, isStreaming, onRegenerate }: M
                   return <ReasoningBlock key={partIndex} content={part.text} />
                 }
                 if (isToolUIPart(part)) {
-                  return <ToolCallCard key={partIndex} part={part} />
+                  return <ToolCallCard key={partIndex} part={part} isActive={isStreamingThis} />
                 }
                 if (isTextUIPart(part) && part.text) {
                   return (
