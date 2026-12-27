@@ -111,8 +111,9 @@ export default function App() {
     if (scrollRef.current) scrollRef.current.scrollTop = 0
   }, [shownTab])
 
+  // The intro plays once per browser, or once per tab if localStorage is full
   const [booted, setBooted] = useState(() => {
-    return sessionStorage.getItem('hud-booted') === 'true'
+    return (localStorage.getItem('hud-booted') || sessionStorage.getItem('hud-booted')) === 'true'
   })
 
   // WebSocket for real-time updates
@@ -121,6 +122,9 @@ export default function App() {
   const handleBootComplete = useCallback(() => {
     setBooted(true)
     sessionStorage.setItem('hud-booted', 'true')
+    try {
+      localStorage.setItem('hud-booted', 'true')
+    } catch { /* quota exceeded */ }
   }, [])
 
   // Command palette commands (only include tabs with keyboard shortcuts)

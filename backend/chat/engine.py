@@ -162,16 +162,23 @@ class ChatEngine:
         return "unknown"
 
     def create_session(
-        self, profile: Optional[str] = None, model: Optional[str] = None
+        self,
+        profile: Optional[str] = None,
+        model: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> ChatSession:
-        """Create a new chat session."""
+        """Create a new chat session.
+
+        A page passes the ``session_id`` of a chat it still has the history of,
+        to get it back after a server restart. If it exists it is returned as is.
+        """
         if not self._cli_available:
             raise ChatNotAvailableError(
                 "Hermes CLI not available. Run: pip install 'hermes-hudui[chat]'  "
                 "(quotes required in zsh)"
             )
 
-        session_id = str(uuid.uuid4())[:8]
+        session_id = session_id or str(uuid.uuid4())[:8]
 
         session = ChatSession(
             id=session_id,
@@ -181,9 +188,7 @@ class ChatEngine:
             backend_type="cli",
         )
         with self._state_lock:
-            self._sessions[session_id] = session
-
-        return session
+            return self._sessions.setdefault(session_id, session)
 
     def get_session(self, session_id: str) -> Optional[ChatSession]:
         """Get session by ID."""
