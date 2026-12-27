@@ -78,6 +78,7 @@ FastAPI Backend (Python)
 - **`api/sessions.py`** — Session search (title + FTS). Filters `source != 'tool'` to exclude HUD-generated sessions.
 - **`api/chat.py`** — Chat session CRUD, SSE streaming endpoint, cancel endpoint.
 - **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message. Captures `hermes_session_id` from stdout, queries `state.db` post-completion for tool calls and reasoning.
+- **`chat/gateway_link.py`** — Only with `HERMES_HUD_CHAT_GATEWAY=1`: one WebSocket to the Hermes gateway (`hermes gateway attach --json`) kept open between messages, so text and tool cards arrive live. The engine falls back to the command only while Hermes cannot have the message. The ticket must never be logged.
 - **`chat/streamer.py`** — SSE event emitter (`emit_token`, `emit_tool_start`, `emit_tool_end`, `emit_reasoning`, `emit_done`).
 - **`cache.py`** — Mtime-based cache invalidation (sessions 30s, skills 60s, patterns 60s, profiles 45s). Exposed by `api/cache.py` as `GET /api/cache/stats`, `POST /api/cache/clear`.
 - **`file_watcher.py`** — Watches `~/.hermes/` via `watchfiles` and maps changed paths to data types.

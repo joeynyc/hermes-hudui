@@ -11,6 +11,13 @@ interface MessageThreadProps {
   onRegenerate?: (messageId: string) => void
 }
 
+// The final answer can differ from the text that was streamed. A 'data-replaced'
+// part then takes back all text since the last tool call.
+function isReplaced(message: UIMessage, partIndex: number) {
+  const next = message.parts.slice(partIndex + 1).find((p) => isToolUIPart(p) || p.type === 'data-replaced')
+  return next?.type === 'data-replaced'
+}
+
 export default function MessageThread({ messages, isStreaming, onRegenerate }: MessageThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null)
 
@@ -40,9 +47,9 @@ export default function MessageThread({ messages, isStreaming, onRegenerate }: M
                   return <ReasoningBlock key={partIndex} content={part.text} />
                 }
                 if (isToolUIPart(part)) {
-                  return <ToolCallCard key={partIndex} part={part} />
+                  return <ToolCallCard key={partIndex} part={part} isActive={isStreamingThis} />
                 }
-                if (isTextUIPart(part) && part.text) {
+                if (isTextUIPart(part) && part.text && !isReplaced(message, partIndex)) {
                   return (
                     <MessageBubble
                       key={partIndex}
