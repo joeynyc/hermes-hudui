@@ -32,6 +32,8 @@ def test_blocking_read_handlers_are_sync_for_fastapi_threadpool() -> None:
         projects.get_projects,
         patterns.get_patterns,
         dashboard.get_dashboard,
+        dashboard.get_dashboard_overview,
+        dashboard.get_dashboard_details,
         agents.get_agents,
         corrections.get_corrections,
         timeline.get_timeline,

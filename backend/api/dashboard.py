@@ -1,16 +1,23 @@
 """Consolidated dashboard endpoint — lean version for the overview narrative."""
 
+import os
+
 from fastapi import APIRouter
 
 from backend.collectors.collect import collect_all
+from backend.collectors.config import collect_config
 from backend.collectors.cron import collect_cron
 from backend.collectors.projects import collect_projects
-from backend.collectors.health import collect_health
+from backend.collectors.health import collect_health, collect_keys
 from backend.collectors.corrections import collect_corrections
 from backend.collectors.gateway import collect_gateway_status
+from backend.collectors.memory import collect_memory
 from backend.collectors.model_analytics import collect_model_analytics
 from backend.collectors.providers import collect_providers
+from backend.collectors.sessions import collect_session_totals, collect_sessions
+from backend.collectors.skills import collect_skills
 from backend.collectors.snapshot import load_snapshots
+from backend.collectors.utils import default_hermes_dir
 from .token_costs import get_token_costs
 from .serialize import to_dict
 
@@ -118,6 +125,105 @@ def build_executive_summary(health, costs: dict, model_analytics, providers, gat
     }
 
 
+def _executive_summary(health) -> dict:
+    return build_executive_summary(
+        health,
+        get_token_costs(),
+        collect_model_analytics(days=7),
+        collect_providers(),
+        collect_gateway_status(),
+    )
+
+
+def _skills_summary(skills) -> dict:
+    return {
+        "total": skills.total,
+        "custom_count": skills.custom_count,
+        "category_counts": skills.category_counts(),
+        "recently_modified": to_dict(skills.recently_modified(5)),
+    }
+
+
+def _top_tools(sessions) -> dict:
+    return dict(sorted(sessions.tool_usage.items(), key=lambda x: -x[1])[:12])
+
+
+def _active_projects() -> dict:
+    """Only active + dirty projects, for the narrative."""
+    projects_data = collect_projects()
+    return {
+        "projects": [
+            to_dict(p) for p in projects_data.projects
+            if p.is_git and (p.activity_level == "active" or p.dirty_files > 0)
+        ],
+        "total": projects_data.total,
+        "git_repos": projects_data.git_repos,
+        "active_count": projects_data.active_count,
+        "dirty_count": projects_data.dirty_count,
+        "projects_dir": projects_data.projects_dir,
+    }
+
+
+@router.get("/dashboard/overview")
+def get_dashboard_overview():
+    """The parts of the dashboard page that are quick to read, so it can show them first."""
+    config = collect_config()
+    memory, user = collect_memory(None, config.memory_char_limit, config.user_char_limit)
+    sessions = collect_session_totals()
+    try:
+        state_db_size = os.path.getsize(os.path.join(default_hermes_dir(), "state.db"))
+    except OSError:
+        state_db_size = 0
+
+    return {
+        "state": {
+            "config": to_dict(config),
+            "memory": {"total_chars": memory.total_chars, "max_chars": memory.max_chars},
+            "user": {"total_chars": user.total_chars, "max_chars": user.max_chars},
+            "skills": _skills_summary(collect_skills()),
+            "sessions": {
+                "total_sessions": sessions.total_sessions,
+                "total_messages": sessions.total_messages,
+                "total_tool_calls": sessions.total_tool_calls,
+                "total_tokens": sessions.total_tokens,
+                "by_source": sessions.by_source(),
+                "daily_stats": [
+                    {"date": day.date, "messages": day.messages}
+                    for day in sessions.daily_stats
+                ],
+                "date_range": to_dict(sessions.date_range),
+            },
+        },
+        "health": {"keys": to_dict(collect_keys()), "state_db_size": state_db_size},
+        "cron": {
+            "jobs": [
+                {
+                    "id": job.id,
+                    "name": job.name,
+                    "enabled": job.enabled,
+                    "paused_reason": job.paused_reason,
+                    "last_error": job.last_error,
+                }
+                for job in collect_cron(history=False).jobs
+            ]
+        },
+        "snapshots": load_snapshots(),
+    }
+
+
+@router.get("/dashboard/details")
+def get_dashboard_details():
+    """The rest of the dashboard page, which waits for git, subprocesses and full scans."""
+    health = collect_health()
+    return {
+        "health": {"services": to_dict(health.services)},
+        "projects": _active_projects(),
+        "corrections": {"total": collect_corrections().total},
+        "tool_usage": _top_tools(collect_sessions()),
+        "executive_summary": _executive_summary(health),
+    }
+
+
 @router.get("/dashboard")
 def get_dashboard():
     """Everything the overview narrative needs — trimmed to essentials."""
@@ -126,10 +232,6 @@ def get_dashboard():
     health = collect_health()
     corrections = collect_corrections()
     snapshots = load_snapshots()
-    token_costs = get_token_costs()
-    model_analytics = collect_model_analytics(days=7)
-    providers = collect_providers()
-    gateway = collect_gateway_status()
 
     # Trim state: only keep what the narrative sections need
     lean_state = {
@@ -149,21 +251,14 @@ def get_dashboard():
             "capacity_pct": state.user.capacity_pct,
             "entry_count": state.user.entry_count,
         },
-        "skills": {
-            "total": state.skills.total,
-            "custom_count": state.skills.custom_count,
-            "category_counts": state.skills.category_counts(),
-            "recently_modified": to_dict(state.skills.recently_modified(5)),
-        },
+        "skills": _skills_summary(state.skills),
         "sessions": {
             "total_sessions": state.sessions.total_sessions,
             "total_messages": state.sessions.total_messages,
             "total_tool_calls": state.sessions.total_tool_calls,
             "total_tokens": state.sessions.total_tokens,
             "by_source": state.sessions.by_source(),
-            "tool_usage": dict(
-                sorted(state.sessions.tool_usage.items(), key=lambda x: -x[1])[:12]
-            ),
+            "tool_usage": _top_tools(state.sessions),
             "daily_stats": to_dict(state.sessions.daily_stats),
             "date_range": to_dict(state.sessions.date_range),
         },
@@ -173,33 +268,12 @@ def get_dashboard():
     # Cron: just jobs list
     cron = to_dict(collect_cron())
 
-    # Projects: only active + dirty for the narrative
-    projects_data = collect_projects()
-    active_projects = [
-        to_dict(p) for p in projects_data.projects
-        if p.is_git and (p.activity_level == "active" or p.dirty_files > 0)
-    ]
-    projects = {
-        "projects": active_projects,
-        "total": projects_data.total,
-        "git_repos": projects_data.git_repos,
-        "active_count": projects_data.active_count,
-        "dirty_count": projects_data.dirty_count,
-        "projects_dir": projects_data.projects_dir,
-    }
-
     return {
         "state": lean_state,
         "health": to_dict(health),
-        "projects": projects,
+        "projects": _active_projects(),
         "cron": cron,
         "corrections": to_dict(corrections),
         "snapshots": snapshots,
-        "executive_summary": build_executive_summary(
-            health,
-            token_costs if isinstance(token_costs, dict) else {},
-            model_analytics,
-            providers,
-            gateway,
-        ),
+        "executive_summary": _executive_summary(health),
     }
