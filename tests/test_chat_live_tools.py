@@ -5,56 +5,44 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 
-from backend.chat.live_tools import LiveTools
+from backend.chat.live_tools import _MARK, LiveTools
 from backend.chat.streamer import ChatStreamer
 
-OURS = 1000  # process id of the turn under test
 SCHEMA = """
-CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, created_source TEXT, started_at REAL);
+CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
     content TEXT, tool_calls TEXT, tool_call_id TEXT, reasoning TEXT, timestamp REAL);
 """
 
 
-@pytest.fixture(autouse=True)
-def no_other_turns(monkeypatch):
-    monkeypatch.setattr(LiveTools, "_turns", [])
-    LiveTools._own_pids.clear()
-
-
 class Hermes:
-    """What Hermes leaves in its folder while it works."""
+    """What Hermes leaves in its database while it works."""
 
     def __init__(self, folder):
         self.folder = folder
-        self.processes = []
         self.db = sqlite3.connect(folder / "state.db", isolation_level=None)
         self.db.executescript(SCHEMA)
         self.clock = time.time()
-        self.process(1, started=-3600)  # an old terminal session
 
-    def process(self, pid, started=0.0, purpose="cli"):
-        created = started if started is None else time.time() + started
-        self.processes.append({"pid": pid, "purpose": purpose, "create_time": created})
-        self.save_processes()
-
-    def save_processes(self):
-        ledger = self.folder / "spawn-ledger.json"
-        ledger.write_text(json.dumps(self.processes))
-
-    def session(self, name, prompt="hi", source="local", created="tool", started=1.0):
-        self.db.execute(
-            "INSERT INTO sessions VALUES (?, ?, ?, ?)",
-            (name, source, created, time.time() + started),
-        )
+    def session(self, name, env=None, prompt="hi"):
+        """Create a session for a process that was started with ``env``."""
+        kept = {k: v for k, v in (env or {}).items() if k.startswith("NODE_")}
+        self.created_with(name, {"policy": {"client_env_json": json.dumps(kept)}})
         self.message(name, "user", content=prompt)
 
+    def created_with(self, name, receipt):
+        value = receipt if isinstance(receipt, str) else json.dumps(receipt)
+        self.db.execute(
+            "INSERT INTO state_meta VALUES (?, ?)", (f"gateway.local_policy.v1:{name}", value)
+        )
+
     def message(self, session, role, at=None, **columns):
-        self.clock = max(self.clock, time.time()) + 0.001
+        self.clock += 0.001
         row = {"session_id": session, "role": role, "timestamp": at or self.clock, **columns}
         self.db.execute(
             f"INSERT INTO messages ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
@@ -73,11 +61,11 @@ def hermes(tmp_path):
     return Hermes(tmp_path)
 
 
-def turn(hermes, prompt="hi", session_id=None, pid=OURS):
+def turn(hermes, prompt="hi", session_id=None):
     """A turn whose hermes process has started; polled by the test, not a thread."""
     live = LiveTools(ChatStreamer(), hermes.folder, prompt, session_id)
     live._run = lambda: None
-    live.start(pid)
+    live.start()
     return live
 
 
@@ -101,8 +89,7 @@ def test_cards_follow_the_tools_and_are_not_repeated_after_the_turn(hermes, monk
 
     live = turn(hermes)
     live._try_poll()  # before hermes has done anything
-    hermes.process(OURS)
-    hermes.session("s")
+    hermes.session("s", live.env)
     live._try_poll()
     hermes.call("s", "a", "b", reasoning="plan")
     live._try_poll()
@@ -127,124 +114,121 @@ def test_cards_follow_the_tools_and_are_not_repeated_after_the_turn(hermes, monk
     assert shown(live) == [("reasoning", "answer")]  # below the answer, as always
 
 
-def outside_process(hermes):
-    hermes.process(2)
+def outside_chat(hermes, live):  # e.g. any program, also with --source tool
     hermes.session("other")
 
 
-def outside_process_of_unknown_age(hermes):
-    hermes.process(2, started=None)
+def outside_chat_before_ours(hermes, live):
+    hermes.session("other")
+    hermes.session("ours", live.env)
+
+
+def outside_chat_after_ours(hermes, live):
+    hermes.session("ours", live.env)
     hermes.session("other")
 
 
-def outside_process_and_ours(hermes):
-    outside_process(hermes)
-    hermes.session("ours")
+def chat_of_another_turn(hermes, live):
+    hermes.session("other", turn(hermes).env)
 
 
-def unlisted_program(hermes):  # no process entry, but two sessions fit
-    hermes.session("other")
-    hermes.session("ours")
+def chat_started_by_a_tool_of_ours(hermes, live):
+    hermes.session("ours", live.env)
+    hermes.session("other", live.env, prompt="another question")
 
 
-def older_chat(hermes):
-    hermes.session("other", started=-5)
+def same_chat_started_by_a_tool_of_ours(hermes, live):
+    hermes.session("ours", live.env)
+    hermes.session("other", live.env)
 
 
-def chat_from_elsewhere(hermes):
-    hermes.session("other", source="cli", created="cli")
+def lost_link(hermes, live):  # also what a Hermes before 0.22.3 leaves
+    hermes.message("other", "user", content="hi")
 
 
-def prompt_was_rewritten(hermes):
-    hermes.session("other", prompt="hi there")
+def link_without_environment(hermes, live):
+    hermes.created_with("other", {"policy": {"client_env_json": None}})
+    hermes.message("other", "user", content="hi")
 
 
-def our_process_is_not_listed(hermes):  # a Hermes that keeps no list
-    hermes.processes = []
-    hermes.save_processes()
-    hermes.session("other")
+def link_in_another_format(hermes, live):
+    hermes.created_with("other", ["policy"])
+    hermes.message("other", "user", content="hi")
 
 
-def broken_process_list(hermes):
-    (hermes.folder / "spawn-ledger.json").write_text("[{")
-    hermes.session("other")
+def broken_link(hermes, live):
+    hermes.created_with("other", '{"policy": {')
+    hermes.message("other", "user", content="hi")
+
+
+def no_links_at_all(hermes, live):
+    hermes.db.execute("DROP TABLE state_meta")
+    hermes.message("other", "user", content="hi")
 
 
 @pytest.mark.parametrize(
     "situation",
     [
-        outside_process, outside_process_of_unknown_age, outside_process_and_ours,
-        unlisted_program, older_chat, chat_from_elsewhere, prompt_was_rewritten,
-        our_process_is_not_listed, broken_process_list,
+        outside_chat, outside_chat_before_ours, outside_chat_after_ours, chat_of_another_turn,
+        chat_started_by_a_tool_of_ours, same_chat_started_by_a_tool_of_ours, lost_link,
+        link_without_environment, link_in_another_format, broken_link, no_links_at_all,
     ],
 )
-def test_calls_that_may_be_another_chats_are_never_shown(hermes, situation):
+def test_only_the_session_of_our_own_process_is_shown(hermes, situation):
     live = turn(hermes)
-    hermes.process(OURS)
-    situation(hermes)
-    live._try_poll()
+    situation(hermes, live)
     hermes.call("other", "x")
+    hermes.call("ours", "a")
     live._try_poll()
     live.stop()
-    assert shown(live) == []
+    certain = (outside_chat_before_ours, outside_chat_after_ours, chat_started_by_a_tool_of_ours)
+    assert shown(live) == ([("start", "a"), ("end", "a")] if situation in certain else [])
 
 
-def test_outside_process_is_remembered_after_it_ended(hermes):
-    live = turn(hermes)
-    hermes.process(OURS)
-    outside_process(hermes)
-    live._try_poll()
-    hermes.processes = [p for p in hermes.processes if p["pid"] != 2]
-    hermes.save_processes()
-    hermes.call("other", "x")
-    live._try_poll()
-    assert shown(live) == []
-
-
-def test_two_turns_with_the_same_prompt_never_mix(hermes):
-    first = turn(hermes, "Do it.", pid=11)
-    second = turn(hermes, "Do it. ", pid=12)  # Hermes may trim it
-    for pid in (11, 12):
-        hermes.process(pid)
-    for name in ("one", "two"):
-        hermes.session(name, prompt="Do it.")
-        hermes.call(name, name)
-        first._try_poll()
-        second._try_poll()
-    assert shown(first) == shown(second) == []
-
-    # Stop, then the same again: the first session may still get rows.
-    first.stop()
-    second.stop()
-    third = turn(hermes, "Do it.", pid=13)
-    hermes.process(13)
-    hermes.session("late", prompt="Do it.")
-    hermes.call("late", "x")
-    third._try_poll()
-    assert shown(third) == []
-
-
-def test_a_turn_does_not_take_the_session_of_an_earlier_one(hermes):
-    first = turn(hermes, pid=11)
-    second = turn(hermes, pid=12)
-    for pid in (11, 12):
-        hermes.process(pid)
-    first._session_id = "one"
-    hermes.session("one")
-    hermes.call("one", "x")
-    second._try_poll()
-    assert shown(second) == []
-
-
-def test_turns_with_different_prompts_run_side_by_side(hermes):
-    turns = {name: turn(hermes, name, pid=pid) for pid, name in enumerate("ab", 11)}
-    for pid, name in enumerate("ab", 11):
-        hermes.process(pid)
-        hermes.session(f"session-{name}", prompt=name)
-        hermes.call(f"session-{name}", f"call-{name}")
+def test_the_same_message_in_several_chats_at_once(hermes):
+    turns = {name: turn(hermes) for name in "abc"}
+    for name, live in turns.items():
+        hermes.session(name, live.env)
+        hermes.call(name, f"call-{name}")
     for name, live in turns.items():
         live._try_poll()
         assert shown(live) == [("start", f"call-{name}")]
+
+
+@pytest.mark.parametrize("jump", [-86400, 86400])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_clock_changes_during_a_turn(hermes, monkeypatch, jump, resumed):
+    started = hermes.clock
+    if resumed:
+        hermes.session("s")
+        hermes.call("s", "old", at=started)
+    live = turn(hermes, session_id="s" if resumed else None)
+    if resumed:
+        hermes.message("s", "user", content="hi")
+    else:
+        hermes.session("s", live.env)
+    hermes.call("s", "a")
+    live._try_poll()
+    assert shown(live) == [("start", "a")]
+
+    hermes.clock = started + jump
+    monkeypatch.setattr(time, "time", lambda: started + jump)
+    hermes.message("s", "tool", tool_call_id="a")
+    hermes.session("other")
+    hermes.call("other", "x")
+    if resumed:
+        hermes.call("s", "old", at=started)  # copied by compression
+    hermes.call("s", "b")
+    live._try_poll()
+    assert shown(live) == [("end", "a"), ("start", "b")]
+
+
+def test_a_known_chat_starts_hermes_with_an_unchanged_environment(hermes, monkeypatch):
+    monkeypatch.setenv("SOME_SETTING", "1")
+    assert turn(hermes, session_id="s").env is None
+    env = turn(hermes).env
+    assert env.pop(_MARK)
+    assert env == os.environ
 
 
 def test_resumed_chat_shows_only_this_turn(hermes):
@@ -253,8 +237,8 @@ def test_resumed_chat_shows_only_this_turn(hermes):
     live = turn(hermes, "next", session_id="s")
     hermes.message("s", "user", content="next")
     hermes.call("s", "old", reasoning="old", at=100)  # copied by compression
-    hermes.call("s", "new", at=live._started_at + 1)
-    hermes.call("s", "new", at=live._started_at + 1)  # copied as well
+    hermes.call("s", "new", at=200)
+    hermes.call("s", "new", at=200)  # copied as well
     hermes.call("someone-else", "x")
     live._try_poll()
     assert shown(live) == [("start", "new")]
@@ -273,7 +257,7 @@ def test_unusable_database_leaves_the_calls_for_after_the_turn(hermes, tmp_path)
     empty = tmp_path / "empty"
     empty.mkdir()
     live = LiveTools(ChatStreamer(), empty, "hi", "s")
-    live.start(OURS)
+    live.start()
     live.stop()
     assert not (empty / "state.db").exists()
 
@@ -307,15 +291,14 @@ def interrupt(*_):
     time.sleep(0.2)
     os._exit(130)
 signal.signal(signal.SIGTERM, interrupt)
-with open("{home}/ledger-" + run, "w") as file:
-    json.dump([{{"pid": os.getpid(), "purpose": "cli", "create_time": time.time()}}], file)
-os.rename("{home}/ledger-" + run, "{home}/spawn-ledger.json")
 db = sqlite3.connect("{home}/state.db", isolation_level=None)
 session = "local-" + run
 def add(role, **columns):
     row = dict(columns, session_id=session, role=role, timestamp=time.time())
     db.execute("INSERT INTO messages (" + ",".join(row) + ") VALUES (" + ",".join("?" * len(row)) + ")", list(row.values()))
-db.execute("INSERT INTO sessions VALUES (?, 'local', 'tool', ?)", (session, time.time()))
+kept = {{k: v for k, v in os.environ.items() if k.startswith("NODE_")}}
+receipt = json.dumps({{"policy": {{"client_env_json": json.dumps(kept)}}}})
+db.execute("INSERT INTO state_meta VALUES (?, ?)", ("gateway.local_policy.v1:" + session, receipt))
 add("user", content=run)
 add("assistant", tool_calls=json.dumps([{{"id": "call-" + run, "function": {{"name": "terminal", "arguments": "{{}}"}}}}]))
 open("{home}/start-" + run, "w").close()
@@ -425,6 +408,6 @@ def test_every_ending_still_ends_the_tool(gateway_chat, tmp_path, ending):
         assert _is_running(tool_of("next"))
     engine.cleanup_all()
     deadline = time.time() + 5
-    while any(t._ended_at is None for t in LiveTools._turns):
+    while any("(_run)" in thread.name for thread in threading.enumerate()):
         assert time.time() < deadline, "a follower outlived its turn"
         time.sleep(0.01)

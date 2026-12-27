@@ -319,6 +319,7 @@ class ChatEngine:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=os.path.expanduser("~"),
+                    env=live_tools.env,
                 )
                 with self._state_lock:
                     owns_run = (
@@ -331,7 +332,7 @@ class ChatEngine:
                 if not owns_run:
                     self._terminate_process(process)
                     return
-                live_tools.start(process.pid)
+                live_tools.start()
                 self._update_run_state(
                     session_id,
                     run_id,

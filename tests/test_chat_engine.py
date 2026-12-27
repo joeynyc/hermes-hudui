@@ -28,8 +28,6 @@ class FakeStdout:
 
 
 class FakeProcess:
-    pid = 0
-
     def __init__(self, stdout_chunks=None, stderr_lines=None, returncode=0):
         self.stdout = FakeStdout(stdout_chunks or [])
         self.stderr = iter(stderr_lines or [])

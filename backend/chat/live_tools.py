@@ -1,17 +1,22 @@
 """Show a turn's tool calls while Hermes works.
 
 ``hermes chat -Q`` prints nothing until the whole turn is over, but Hermes saves
-each tool call to state.db before it runs it. This only reads: the hermes command
-and the way it is stopped do not depend on it.
+each tool call to state.db before it runs it. This only reads the database.
+
+Hermes prints the id of a new chat at the end, too. To know it earlier, the
+process gets a random mark in its environment. Hermes 0.22.3 and later store the
+toolchain variables of the client (``NODE_*`` and others) with the session that
+they create for it, so the session with the mark is the one of this process. If
+no session has it, the calls are shown after the turn.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
-import time
-from collections import deque
+import uuid
 from contextlib import closing
 from pathlib import Path
 from typing import Iterator
@@ -19,9 +24,9 @@ from typing import Iterator
 from .streamer import ChatStreamer
 
 _POLL_S = 0.25
-# Another hermes process this much older than ours has long created its session.
-# Also how long an ended turn still counts as a possible owner of a new session.
-_OVERLAP_S = 60
+_MARK = "NODE_HUDUI_RUN"
+# Where Hermes keeps what a session was created with, by session id.
+_CREATED_WITH = "gateway.local_policy.v1:"
 
 
 def tool_calls(raw: str) -> Iterator[tuple[str, str, dict]]:
@@ -48,10 +53,6 @@ def row_key(row: sqlite3.Row) -> tuple:
 class LiveTools:
     """Follows one turn in state.db from before Hermes starts until it answers."""
 
-    _lock = threading.Lock()
-    _turns: list["LiveTools"] = []  # running and recently ended ones
-    _own_pids: deque[int] = deque(maxlen=200)
-
     def __init__(
         self,
         streamer: ChatStreamer,
@@ -61,53 +62,52 @@ class LiveTools:
     ):
         self.sent_rows: set[tuple] = set()
         self.sent_reasoning: set[str] = set()
+        # What to start hermes with; None is the HUD's own environment.
+        self.env: dict[str, str] | None = None
         self._streamer = streamer
         self._db = hermes_dir / "state.db"
         self._prompt = prompt
         self._session_id = session_id
-        self._pid = 0
-        self._started_at = time.time()
-        self._ended_at: float | None = None  # monotonic
-        self._uncertain = False
+        self._mark = uuid.uuid4().hex
         self._running: list[str] = []  # ids of unfinished cards
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        # Before the last row id is read: a turn that does not see this one yet
-        # can then only claim a session that this one does not consider.
-        with self._lock:
-            now = time.monotonic()
-            self._turns[:] = [
-                t for t in self._turns
-                if t._ended_at is None or now - t._ended_at < _OVERLAP_S
-            ]
-            self._turns.append(self)
         self._last_id: int | None = None
+        # Compression copies the rows of earlier turns; these tell them apart.
+        self._earlier: set[int] = set()
+        if session_id is None:
+            self.env = {**os.environ, _MARK: self._mark}
         try:
             with closing(self._connect()) as conn:
-                row = conn.execute("SELECT MAX(rowid) FROM messages").fetchone()
-            self._last_id = row[0] or 0
+                self._last_id = (
+                    conn.execute("SELECT MAX(rowid) FROM messages").fetchone()[0] or 0
+                )
+                if session_id is not None:
+                    self._earlier = {
+                        hash(row_key(row))
+                        for row in conn.execute(
+                            """SELECT timestamp, tool_calls, reasoning FROM messages
+                               WHERE session_id = ? AND role = 'assistant'""",
+                            (session_id,),
+                        )
+                    }
         except (sqlite3.Error, OSError):
-            pass  # no usable database: the calls are shown after the turn
+            self._last_id = None  # not usable: the calls are shown after the turn
 
-    def start(self, pid: int) -> None:
-        """Follow the turn that the hermes process ``pid`` was started for."""
-        self._pid = pid
-        with self._lock:
-            self._own_pids.append(pid)
+    def start(self) -> None:
+        """Follow the turn that hermes was started for."""
         if self._last_id is not None:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
 
     def stop(self) -> None:
         """Show what is left and stop. Nothing is sent after this returns."""
-        if self._ended_at is not None:
-            return
         self._stop.set()
         if self._thread:
             self._thread.join()
+            self._thread = None
             self._try_poll()
-        self._finish_cards()
-        self._ended_at = time.monotonic()
+            self._finish_cards()
 
     def _run(self) -> None:
         last = None
@@ -120,8 +120,6 @@ class LiveTools:
                 changed = state != last
                 last = state
                 self._try_poll()
-                if self._uncertain:
-                    return
 
     def _db_state(self) -> list:
         """Tell cheaply whether anything was written, without opening the database."""
@@ -165,7 +163,7 @@ class LiveTools:
                 if row["tool_call_id"] in self._running:
                     self._running.remove(row["tool_call_id"])
                     self._streamer.emit_tool_end(row["tool_call_id"])
-            elif row["timestamp"] >= self._started_at:  # not a copy of an older turn
+            elif hash(row_key(row)) not in self._earlier:
                 if row["tool_calls"]:
                     for shown in (*held, row):
                         self._show(shown)
@@ -194,68 +192,26 @@ class LiveTools:
         self._running.clear()
 
     def _find_session(self, conn: sqlite3.Connection) -> str | None:
-        """Return the new session of this turn, but only when it cannot be another's.
+        """Return the session that Hermes created for our process, if it is certain.
 
-        Hermes prints the id of a new session only at the end. Until then the
-        session is known by its first message. Every ``hermes chat`` registers its
-        process before it creates a session, so if none but the HUD's own ran at
-        this time, and no other turn of the HUD has this prompt, it is ours.
+        The tools of our turn inherit the mark. A chat that one of them starts is
+        told apart by its first message.
         """
-        if self._uncertain:
-            return None
-        found = conn.execute(
-            """SELECT DISTINCT session_id FROM messages
-               WHERE rowid > ? AND role = 'user' AND content = ? AND timestamp >= ?
-               LIMIT 2""",
-            (self._last_id, self._prompt, self._started_at),
-        ).fetchall()
-        # After the search: whoever created a session was known before it did.
-        # An ended process may be gone from the list next time, so remember it.
-        self._uncertain = len(found) > 1 or self._others_running()
-        if self._uncertain or not found:
-            return None
-        session = conn.execute(
-            "SELECT * FROM sessions WHERE id = ?", (found[0]["session_id"],)
-        ).fetchone()
-        if session is None or session["started_at"] < self._started_at:
-            return None
-        # A session that a gateway runs can have the source "local"; the --source
-        # of the command is then in created_source.
-        sources = [session[k] for k in ("source", "created_source") if k in session.keys()]
-        if "tool" not in sources:
-            return None
-        with self._lock:
-            if any(t._session_id == session["id"] for t in self._turns):
-                return None
-            # Set here, so that no other turn can take it from now on.
-            self._session_id = session["id"]
-        return session["id"]
-
-    def _others_running(self) -> bool:
-        """Whether something else may be creating a session with the same prompt."""
-        def letters(text: str) -> str:  # Hermes may clean up a prompt
-            return "".join(filter(str.isalnum, text))
-
-        with self._lock:
-            own_pids = set(self._own_pids)
-            for turn in self._turns:
-                if (
-                    turn is not self
-                    and turn._session_id is None
-                    and letters(turn._prompt) == letters(self._prompt)
-                ):
-                    return True
-        ledger = self._db.with_name("spawn-ledger.json")
-        entries = [
-            e for e in json.loads(ledger.read_text(encoding="utf-8-sig"))
-            if e.get("purpose") == "cli"
-        ]
-        ours = next(e for e in entries if e["pid"] == self._pid)
-        return any(
-            e["pid"] not in own_pids
-            and (
-                e.get("create_time") is None
-                or e["create_time"] > ours["create_time"] - _OVERLAP_S
-            )
-            for e in entries
+        # No DISTINCT: SQLite would then read an index of all messages.
+        rows = conn.execute(
+            """SELECT session_id FROM messages
+               WHERE rowid > ? AND role = 'user' AND content = ?""",
+            (self._last_id, self._prompt),
         )
+        found = {row["session_id"] for row in rows}
+        ours = [session_id for session_id in found if self._has_mark(conn, session_id)]
+        return ours[0] if len(ours) == 1 else None
+
+    def _has_mark(self, conn: sqlite3.Connection, session_id: str) -> bool:
+        row = conn.execute(
+            "SELECT value FROM state_meta WHERE key = ?", (_CREATED_WITH + session_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        client_env = json.loads(row["value"])["policy"].get("client_env_json")
+        return client_env is not None and json.loads(client_env).get(_MARK) == self._mark
