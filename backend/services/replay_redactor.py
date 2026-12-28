@@ -16,12 +16,14 @@ PATTERNS: list[tuple[str, str, str, re.Pattern[str]]] = [
     ("github_token", "critical", "[REDACTED_GITHUB_TOKEN]", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b")),
     ("aws_key", "critical", "[REDACTED_AWS_KEY]", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("ssh_key", "critical", "[REDACTED_SSH_KEY]", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL)),
-    ("env_var", "high", "[REDACTED_ENV_VALUE]", re.compile(r"\b[A-Z][A-Z0-9_]{2,}\s*=\s*[^\s'\"]{8,}")),
     ("basic_auth_url", "high", "[REDACTED_URL]", re.compile(r"https?://[^/\s:@]+:[^/\s:@]+@[^\s]+")),
     ("tokenized_url", "high", "[REDACTED_URL]", re.compile(r"https?://[^\s]+[?&](?:token|key|secret|auth|signature)=[^\s&]+", re.IGNORECASE)),
+    ("env_var", "high", "[REDACTED_ENV_VALUE]", re.compile(r"\b[A-Z][A-Z0-9_]{2,}\s*=\s*[^\s'\"]{8,}")),
     ("email", "medium", "[REDACTED_EMAIL]", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("local_path", "medium", "[REDACTED_LOCAL_PATH]", re.compile(r"(?:/Users|/home|/var/folders|/tmp)/[A-Za-z0-9._/-]+")),
 ]
+
+SEVERITY_ORDER = ("medium", "high", "critical")
 
 RAW_FIELD_NAMES = {"raw_content", "reasoning"}
 RAW_METADATA_KEYS = {"arguments", "args", "command", "output", "stderr", "stdout"}
@@ -42,9 +44,11 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
         def _hide(preview: str) -> str:
             counters[kind] = counters.get(kind, 0) + 1
             replacement = f"{base_replacement[:-1]}_{counters[kind]}]"
+            # Hiding text that already holds a placeholder takes over that finding.
+            covered = [finding.severity for finding in findings if finding.replacement in preview] if "[REDACTED_" in preview else []
             findings.append(RedactionFinding(
                 finding_id=_finding_id(field_path, kind, offset + len(findings) + 1),
-                severity=severity,  # type: ignore[arg-type]
+                severity=max([severity, *covered], key=SEVERITY_ORDER.index),  # type: ignore[arg-type]
                 type=kind,
                 field_path=field_path,
                 preview=preview[:80],
@@ -61,7 +65,7 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
         for preview in sorted(known | hidden.keys(), key=lambda item: (-len(item), item)):
             if preview in redacted:
                 redacted = redacted.replace(preview, hidden.get(preview) or _hide(preview))
-    return redacted, findings
+    return redacted, [finding for finding in findings if finding.replacement in redacted]
 
 
 def _redact_value(value: Any, field_path: str) -> tuple[Any, list[RedactionFinding]]:
