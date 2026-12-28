@@ -77,3 +77,24 @@ def test_scan_text_redacts_urls_before_emails_and_numbers_repeated_matches_per_s
         == "Contact [REDACTED_EMAIL_1] or [REDACTED_EMAIL_2] and [REDACTED_URL_1]"
     )
     assert all(f.replacement in redacted for f in findings)
+
+
+def test_scan_text_hides_copies_glued_to_other_text() -> None:
+    from backend.services.replay_redactor import _scan_text
+
+    key = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+    redacted, _ = _scan_text(f"use {key} then x{key}", "f")
+    assert redacted == "use [REDACTED_GITHUB_TOKEN_1] then x[REDACTED_GITHUB_TOKEN_1]"
+
+    redacted, _ = _scan_text("mail alice@example.com and alice@example.com_old", "f")
+    assert redacted == "mail [REDACTED_EMAIL_1] and [REDACTED_EMAIL_1]_old"
+
+
+def test_scan_text_hides_glued_copy_of_an_email_seen_only_inside_a_url() -> None:
+    from backend.services.replay_redactor import _scan_text
+
+    redacted, findings = _scan_text(
+        "https://h.example.com/a?to=alice@example.com&token=secret123 alice@example.com_old", "f"
+    )
+    assert redacted == "[REDACTED_URL_1] [REDACTED_EMAIL_1]_old"
+    assert [finding.type for finding in findings] == ["tokenized_url", "email"]

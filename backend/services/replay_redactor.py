@@ -37,10 +37,11 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
     findings: list[RedactionFinding] = []
     counters: dict[str, int] = {}
     for kind, severity, base_replacement, pattern in PATTERNS:
-        def _replace(match: re.Match[str], kind=kind, severity=severity, base_replacement=base_replacement) -> str:
+        hidden: dict[str, str] = {}
+
+        def _hide(preview: str) -> str:
             counters[kind] = counters.get(kind, 0) + 1
             replacement = f"{base_replacement[:-1]}_{counters[kind]}]"
-            preview = match.group(0)
             findings.append(RedactionFinding(
                 finding_id=_finding_id(field_path, kind, offset + len(findings) + 1),
                 severity=severity,  # type: ignore[arg-type]
@@ -49,9 +50,17 @@ def _scan_text(value: str, field_path: str, offset: int = 0) -> tuple[str, list[
                 preview=preview[:80],
                 replacement=replacement,
             ))
+            hidden.setdefault(preview, replacement)
             return replacement
 
-        redacted = pattern.sub(_replace, redacted)
+        # An earlier pattern may already have hidden a match (an email inside a URL),
+        # so the values to look for come from the original text too.
+        known = {match.group(0) for match in pattern.finditer(value)} if findings else set()
+        redacted = pattern.sub(lambda match: _hide(match.group(0)), redacted)
+        # A copy glued to other text has no word boundary, so the pattern misses it.
+        for preview in sorted(known | hidden.keys(), key=lambda item: (-len(item), item)):
+            if preview in redacted:
+                redacted = redacted.replace(preview, hidden.get(preview) or _hide(preview))
     return redacted, findings
 
 
