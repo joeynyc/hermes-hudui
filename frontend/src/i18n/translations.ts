@@ -147,6 +147,9 @@ export const translations = {
     // Dashboard
     'dashboard.title': 'Dashboard',
     'dashboard.collecting': 'Collecting state...',
+    'dashboard.loadFailed': 'Could not load this data.',
+    'dashboard.retry': 'Retry',
+    'dashboard.noActiveProjects': 'No active projects.',
     'dashboard.overview': 'Overview',
     'dashboard.whatIKnow': 'What I Know',
     'dashboard.whatIRemember': 'What I Remember',
@@ -365,6 +368,7 @@ export const translations = {
     'cron.monitor': 'monitor',
     'cron.notepad': 'Notepad',
     'cron.recentRuns': 'Recent runs',
+    'cron.manualRunFailed': 'Manual run failed',
 
     // Projects
     'projects.title': 'Projects',
@@ -730,6 +734,9 @@ export const translations = {
     // Dashboard
     'dashboard.title': '仪表盘',
     'dashboard.collecting': '正在收集状态...',
+    'dashboard.loadFailed': '数据加载失败。',
+    'dashboard.retry': '重试',
+    'dashboard.noActiveProjects': '暂无活跃项目。',
     'dashboard.overview': '概览',
     'dashboard.whatIKnow': '我所知',
     'dashboard.whatIRemember': '我所记',
@@ -948,6 +955,7 @@ export const translations = {
     'cron.monitor': '监视',
     'cron.notepad': '记事本',
     'cron.recentRuns': '最近运行',
+    'cron.manualRunFailed': '手动运行失败',
 
     // Projects
     'projects.title': '项目',

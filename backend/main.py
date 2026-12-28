@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import atexit
 import ipaddress
 import logging
 import os
+import signal
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -250,12 +254,43 @@ class LocalOriginMiddleware:
         return headers
 
 
+def _stop_chats_on_exit_signal() -> None:
+    """End running chats as soon as the server is told to stop.
+
+    uvicorn waits for open responses before it runs the lifespan shutdown, so a
+    chat stream would otherwise hold up the exit until its Hermes run finishes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return  # signal handlers can only be set from the main thread
+    loop = asyncio.get_running_loop()
+
+    def stop_chats() -> None:
+        # Ending a chat can block for seconds. Not a daemon thread, so that a
+        # forced exit still waits for it.
+        threading.Thread(target=chat_engine.cleanup_all).start()
+
+    def chain(server_handler):
+        def handler(sig, frame):
+            server_handler(sig, frame)
+            loop.call_soon_threadsafe(stop_chats)
+
+        return handler
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        server_handler = signal.getsignal(sig)
+        if callable(server_handler):
+            signal.signal(sig, chain(server_handler))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan: start/stop file watcher."""
     # Startup
     hermes_dir = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     await start_watcher(hermes_dir)
+    # A forced stop (second Ctrl+C) skips the shutdown steps after the yield.
+    atexit.register(chat_engine.cleanup_all)
+    _stop_chats_on_exit_signal()
     logger.info(f"Hermes HUD started, watching {hermes_dir}")
 
     yield

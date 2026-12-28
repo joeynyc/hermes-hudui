@@ -8,7 +8,7 @@ const { chromium } = require('playwright')
 const bundle = path.resolve(process.argv[2] || path.join(__dirname, '../../frontend/dist'))
 const origin = 'http://127.0.0.1:5173'
 const session = { id: 'synthetic-existing', title: 'Synthetic Chat', backend_type: 'synthetic', is_active: true }
-const existing = { id: 'existing', role: 'assistant', parts: [{ type: 'text', text: 'Existing conversation' }] }
+const existing = { id: 'existing', role: 'assistant', parts: [{ type: 'text', text: 'Existing conversation\n\n```js\nlet kept = 1\n```' }] }
 const sessionsURL = '/api/chat/sessions'
 const messageURL = `${sessionsURL}/${session.id}/message`
 const toolPrompt = 'Run a synthetic tool'
@@ -64,7 +64,7 @@ async function main() {
 
       writes.push([request.method(), pathname])
       if (request.method() === 'POST' && pathname === sessionsURL && serverSession === null) {
-        serverSession = { ...session, id: 'synthetic-restored', title: 'Restored Chat' }
+        serverSession = { ...session, id: request.postDataJSON().id, title: 'Restored Chat' }
         return route.fulfill({ json: serverSession })
       }
       if (request.method() !== 'POST' || pathname !== messageURL) return route.fulfill({ status: 405 })
@@ -101,8 +101,10 @@ async function main() {
     }
 
     await previous.waitFor()
+    const codeBlock = await page.locator('pre code').elementHandle()
     await send(toolPrompt)
     await toolCard.waitFor()
+    assert.equal(await codeBlock.evaluate(node => node.isConnected), true, 'A new message must not remount earlier code blocks')
     await send(errorPrompt)
     await streamError.waitFor()
     await page.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -137,6 +139,7 @@ async function main() {
     assert.equal(await toolCard.count(), 1)
     assert.equal(toolRuns, 1)
     assert.equal(pageLoads, 1)
+    assert.equal(serverSession.id, session.id, 'A restored chat keeps its id')
     assert.deepEqual(writes.slice(3), [['POST', messageURL], ['POST', sessionsURL]])
     console.log('Chat Retry also restored saved history after a synthetic session loss.')
   } finally {

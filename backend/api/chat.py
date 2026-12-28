@@ -2,21 +2,73 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..chat import (
     ChatNotAvailableError,
+    ChatStreamer,
     chat_engine,
 )
+from ..websocket_manager import ws_manager
+
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+# How long a run whose stream dropped may continue with no HUD page open. A page
+# that loses /ws retries about 1, 3, 7, 15, 31 and 61 s later, so this outlasts
+# any outage shorter than a minute.
+_ABANDON_GRACE_S = 75
+_ABANDON_POLL_S = 1
+_abandon_checks: set[asyncio.Task[None]] = set()
+
+
+async def _cancel_if_abandoned(session_id: str, streamer: ChatStreamer) -> None:
+    """Cancel a run whose stream dropped once no HUD page is left to want it."""
+    dropped_at = time.monotonic()
+    while chat_engine.owns_run(session_id, streamer):
+        no_page_since = max(dropped_at, ws_manager.last_disconnect)
+        if (
+            ws_manager.get_connection_count() == 0
+            and time.monotonic() - no_page_since >= _ABANDON_GRACE_S
+        ):
+            # Terminating can block for seconds, so keep it off the event loop.
+            await run_in_threadpool(
+                chat_engine.cancel_stream, session_id, expected_streamer=streamer
+            )
+            return
+        await asyncio.sleep(_ABANDON_POLL_S)
+
+
+class _ChatStreamingResponse(StreamingResponse):
+    """Stream a run and watch over it if the client leaves before it ends.
+
+    This cannot be a ``finally`` in the body generator: Starlette does not close
+    the generator after a disconnect, so that would only run when the garbage
+    collector happens to find it.
+    """
+
+    def __init__(self, session_id: str, streamer: ChatStreamer, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._run = (session_id, streamer)
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            check = asyncio.create_task(_cancel_if_abandoned(*self._run))
+            _abandon_checks.add(check)
+            check.add_done_callback(_abandon_checks.discard)
 
 
 # Request/Response Models
 class CreateSessionRequest(BaseModel):
+    id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     profile: str | None = None
     model: str | None = None
 
@@ -56,7 +108,7 @@ def create_session(request: CreateSessionRequest) -> SessionResponse:
     """Create a new chat session."""
     try:
         session = chat_engine.create_session(
-            profile=request.profile, model=request.model
+            profile=request.profile, model=request.model, session_id=request.id
         )
         return SessionResponse(
             id=session.id,
@@ -155,20 +207,24 @@ def send_and_stream(
         raise HTTPException(status_code=500, detail=str(e))
 
     def event_generator():
-        completed = False
-        try:
-            yield 'data: {"type":"start"}\n\n'
-            for event in streamer.iter_events():
-                yield streamer.to_sse(event)
-            completed = True
-            yield "data: [DONE]\n\n"
-        finally:
-            # StreamingResponse closes the generator when the client disconnects.
-            # The identity guard avoids cancelling a newer run for this session.
-            if not completed:
-                chat_engine.cancel_stream(session_id, expected_streamer=streamer)
+        yield 'data: {"type":"start"}\n\n'
+        for event in streamer.iter_events():
+            yield streamer.to_sse(event)
+            if event.type == "tool-input-available":
+                call = event.data
+                session.shown_tools.append(
+                    (call["toolCallId"], call["toolName"], call["input"])
+                )
+        # Not reached if the client left early, and a stopped stream ends without
+        # sending everything. What is missing then comes with the next answer.
+        if streamer.last_row and not streamer._stopped.is_set():
+            session.delivered_row = streamer.last_row
+            session.shown_tools = []
+        yield "data: [DONE]\n\n"
 
-    return StreamingResponse(
+    return _ChatStreamingResponse(
+        session_id,
+        streamer,
         event_generator(),
         media_type="text/event-stream",
         headers={

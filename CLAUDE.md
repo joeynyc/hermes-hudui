@@ -78,6 +78,8 @@ FastAPI Backend (Python)
 - **`api/sessions.py`** — Session search (title + FTS). Filters `source != 'tool'` to exclude HUD-generated sessions.
 - **`api/chat.py`** — Chat session CRUD, SSE streaming endpoint, cancel endpoint.
 - **`chat/engine.py`** — Singleton `ChatEngine` spawning `hermes chat -q <msg> -Q --source tool` per message. Captures `hermes_session_id` from stdout, queries `state.db` post-completion for tool calls and reasoning.
+- **`chat/gateway_link.py`** — Only with `HERMES_HUD_CHAT_GATEWAY=1`: one WebSocket to the Hermes gateway (`hermes gateway attach --json`) kept open between messages, so text and tool cards arrive live. The engine falls back to the command only while Hermes cannot have the message. The ticket must never be logged.
+- **`chat/live_tools.py`** — Follows `state.db` (read-only) while a turn runs, so its tool cards appear as the tools start. Finds a new chat's session by a random mark in the environment of the `hermes` process, which Hermes 0.22.3+ stores with the session; without it the cards come after the turn.
 - **`chat/streamer.py`** — SSE event emitter (`emit_token`, `emit_tool_start`, `emit_tool_end`, `emit_reasoning`, `emit_done`).
 - **`cache.py`** — Mtime-based cache invalidation (sessions 30s, skills 60s, patterns 60s, profiles 45s). Exposed by `api/cache.py` as `GET /api/cache/stats`, `POST /api/cache/clear`.
 - **`file_watcher.py`** — Watches `~/.hermes/` via `watchfiles` and maps changed paths to data types.
@@ -97,7 +99,7 @@ FastAPI Backend (Python)
 
 **Adding a tab:** Create collector in `backend/collectors/`, dataclass in `backend/collectors/models.py`, route module in `backend/api/` (register its router in `main.py`), panel component with `useApi`, register in `TopBar.tsx` TABS + `App.tsx` TabContent/GRID_CLASS.
 
-**Chat engine:** Stateless per-message subprocess. No backend message persistence — history lives in localStorage. On server restart, ChatPanel re-creates backend sessions and migrates localStorage keys to new IDs.
+**Chat engine:** Stateless per-message subprocess. No backend message persistence — history lives in localStorage. On server restart, ChatPanel re-creates the lost backend sessions under their old IDs, so stored history is never moved, copied or deleted.
 
 **Memory editing:** Sync `def` endpoints (not `async`) so FastAPI auto-threads blocking I/O. File locking via `fcntl.flock` on `.lock` files. Atomic writes via `tempfile.mkstemp` + `os.replace`. Entries delimited by `\n§\n`.
 

@@ -10,12 +10,13 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
-    {name = "Joey Rodriguez"},
+    {name = "joeynyc"},
 ]
 keywords = ["ai", "agent", "dashboard", "webui", "hermes"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.34.0",
+    "websockets>=15.0",
     "pyyaml>=6.0",
     "watchfiles>=0.24.0",
     "pillow>=10.0",

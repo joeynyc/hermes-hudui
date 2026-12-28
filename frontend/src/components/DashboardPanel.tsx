@@ -6,15 +6,30 @@ function money(value: number | null | undefined) {
   return `$${(value || 0).toFixed(2)}`
 }
 
-function ExecutiveSummary({ summary }: { summary: any }) {
-  const { t } = useTranslation()
-  if (!summary) return null
+// Stands in for a value from the slower second request: still loading, or failed
+const missing = (failed: boolean) => (failed ? '—' : '…')
 
-  const health = summary.health || {}
-  const spend = summary.spend || {}
-  const model = summary.model || {}
-  const risks = summary.risks || {}
-  const actions = summary.actions || []
+function LoadFailed({ onRetry }: { onRetry: () => void }) {
+  const { t } = useTranslation()
+  return (
+    <div role="alert" style={{ color: 'var(--hud-error)' }}>
+      {t('dashboard.loadFailed')}
+      <button className="ml-2 px-2 border cursor-pointer" style={{ borderColor: 'var(--hud-border)', color: 'var(--hud-primary)' }} onClick={onRetry}>
+        {t('dashboard.retry')}
+      </button>
+    </div>
+  )
+}
+
+function ExecutiveSummary({ summary, failed, onRetry }: { summary: any; failed: boolean; onRetry: () => void }) {
+  const { t } = useTranslation()
+  const loaded = !!summary
+
+  const health = summary?.health || {}
+  const spend = summary?.spend || {}
+  const model = summary?.model || {}
+  const risks = summary?.risks || {}
+  const actions = summary?.actions || []
 
   const cards = [
     {
@@ -49,28 +64,36 @@ function ExecutiveSummary({ summary }: { summary: any }) {
         {cards.map((card) => (
           <div key={card.label} className="p-2 border" style={{ borderColor: 'var(--hud-border)' }}>
             <div className="text-[11px] uppercase tracking-widest" style={{ color: 'var(--hud-text-dim)' }}>{card.label}</div>
-            <div className="text-[15px] font-bold truncate" style={{ color: card.color }}>{card.value}</div>
-            <div className="text-[11px] truncate" style={{ color: 'var(--hud-text-dim)' }}>{card.meta}</div>
+            <div className="text-[15px] font-bold truncate" style={{ color: loaded ? card.color : 'var(--hud-text-dim)' }}>{loaded ? card.value : missing(failed)}</div>
+            <div className="text-[11px] truncate" style={{ color: 'var(--hud-text-dim)' }}>{loaded ? card.meta : '\u00a0'}</div>
           </div>
         ))}
       </div>
-      {spend.top_session?.title && (
-        <div className="text-[12px] mb-2" style={{ color: 'var(--hud-text-dim)' }}>
-          {t('dashboard.topCostSession')}: <span style={{ color: 'var(--hud-text)' }}>{spend.top_session.title}</span> {money(spend.top_session.cost_usd)}
-        </div>
-      )}
-      <div className="text-[12px] space-y-1">
-        {actions.length === 0 ? (
-          <div style={{ color: 'var(--hud-success)' }}>{t('dashboard.noActionItems')}</div>
-        ) : actions.slice(0, 5).map((action: any) => (
-          <div key={`${action.source}:${action.label}`} className="flex items-center gap-2">
-            <span style={{ color: action.severity === 'broken' ? 'var(--hud-error)' : 'var(--hud-warning)' }}>
-              {action.severity === 'broken' ? '!' : '•'}
-            </span>
-            <span className="font-medium">{action.label}</span>
-            <span style={{ color: 'var(--hud-text-dim)' }}>{action.source}</span>
-          </div>
+      {/* Room for the top session and five actions, so the panels below never move */}
+      <div className="text-[12px] min-h-[150px] sm:min-h-[132px]">
+        {!loaded && (failed ? <LoadFailed onRetry={onRetry} /> : (
+          <div className="animate-pulse" style={{ color: 'var(--hud-text-dim)' }}>{t('dashboard.collecting')}</div>
         ))}
+        {spend.top_session?.title && (
+          <div className="mb-2" style={{ color: 'var(--hud-text-dim)' }}>
+            {t('dashboard.topCostSession')}: <span style={{ color: 'var(--hud-text)' }}>{spend.top_session.title}</span> {money(spend.top_session.cost_usd)}
+          </div>
+        )}
+        {loaded && (
+          <div className="space-y-1">
+            {actions.length === 0 ? (
+              <div style={{ color: 'var(--hud-success)' }}>{t('dashboard.noActionItems')}</div>
+            ) : actions.slice(0, 5).map((action: any) => (
+              <div key={`${action.source}:${action.label}`} className="flex items-center gap-2">
+                <span style={{ color: action.severity === 'broken' ? 'var(--hud-error)' : 'var(--hud-warning)' }}>
+                  {action.severity === 'broken' ? '!' : '•'}
+                </span>
+                <span className="font-medium">{action.label}</span>
+                <span style={{ color: 'var(--hud-text-dim)' }}>{action.source}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </Panel>
   )
@@ -147,14 +170,14 @@ function WhatIKnow({ sessions, skills }: { sessions: any; skills: any }) {
   )
 }
 
-function WhatIRemember({ memory, user, corrections, sessions }: { memory: any; user: any; corrections: any; sessions: any }) {
+function WhatIRemember({ memory, user, corrections, sessions, failed }: { memory: any; user: any; corrections: any; sessions: any; failed: boolean }) {
   const { t } = useTranslation()
   const sev = corrections?.by_severity || {}
   const sevParts = []
   const dr = sessions?.date_range
   const days = dr?.[0] ? Math.floor((new Date(dr[1]).getTime() - new Date(dr[0]).getTime()) / 86400000) + 1 : 0
   const totalMessages = sessions?.total_messages || 0
-  const totalCorrections = corrections?.total || 0
+  const totalCorrections = corrections ? corrections.total || 0 : missing(failed)
 
   if (sev.critical) sevParts.push(<span key="c" style={{ color: 'var(--hud-error)' }}>{sev.critical} {t('dashboard.critical')}</span>)
   if (sev.major) sevParts.push(<span key="m" style={{ color: 'var(--hud-warning)' }}>{sev.major} {t('dashboard.major')}</span>)
@@ -164,6 +187,7 @@ function WhatIRemember({ memory, user, corrections, sessions }: { memory: any; u
     <Panel title={t('dashboard.whatIRemember')}>
       <CapacityBar value={memory?.total_chars || 0} max={memory?.max_chars || 2200} label={t('dashboard.memory')} />
       <CapacityBar value={user?.total_chars || 0} max={user?.max_chars || 1375} label={t('dashboard.user')} />
+      {!(corrections?.total > 0) && <div className="mt-2 text-[13px]">{'\u00a0'}</div>}
       {corrections?.total > 0 && (
         <div className="mt-2 text-[13px] flex items-center gap-1">
           <span style={{ color: 'var(--hud-warning)' }}>◉</span>
@@ -197,7 +221,7 @@ function WhatIRemember({ memory, user, corrections, sessions }: { memory: any; u
           }}
         >
           <div>{t('dashboard.processedThoughts')} {totalMessages.toLocaleString()} {t('dashboard.thoughtsAcross')} {days} {t('dashboard.days')}</div>
-          <div>{t('dashboard.correctedTimes')} {totalCorrections} {t('dashboard.timesAndBetter')}</div>
+          <div>{t('dashboard.correctedTimes')} <span className="inline-block min-w-[2ch] text-center">{totalCorrections}</span> {t('dashboard.timesAndBetter')}</div>
           <div style={{ color: 'var(--hud-primary-dim)' }}>{t('dashboard.doNotForget')}</div>
           <div className="font-bold" style={{ color: 'var(--hud-accent)' }}>{t('dashboard.stillBecoming')}</div>
         </div>
@@ -206,10 +230,9 @@ function WhatIRemember({ memory, user, corrections, sessions }: { memory: any; u
   )
 }
 
-function WhatISee({ health }: { health: any }) {
+function WhatISee({ health, services, failed }: { health: any; services: any; failed: boolean }) {
   const { t } = useTranslation()
   const keys = health?.keys || []
-  const services = health?.services || []
 
   return (
     <Panel title={t('dashboard.whatISee')}>
@@ -225,7 +248,9 @@ function WhatISee({ health }: { health: any }) {
         ))}
       </div>
       <div className="text-[13px] space-y-0.5">
-        {services.map((s: any, i: number) => (
+        {/* Always three services */}
+        {!services && [0, 1, 2].map(i => <div key={i} style={{ color: 'var(--hud-text-dim)' }}>{missing(failed)}</div>)}
+        {services?.map((s: any, i: number) => (
           <div key={i} className="flex items-center gap-1">
             <span style={{ color: s.running ? 'var(--hud-secondary)' : 'var(--hud-text-dim)' }}>
               ▸
@@ -263,15 +288,17 @@ function WhatImLearning({ skills }: { skills: any }) {
   )
 }
 
-function WhatImWorkingOn({ projects }: { projects: any }) {
+function WhatImWorkingOn({ projects, failed }: { projects: any; failed: boolean }) {
   const { t } = useTranslation()
   const all = projects?.projects || []
   const active = all.filter((p: any) => p.is_git && (p.activity_level === 'active' || p.dirty_files > 0))
-  if (!active.length) return null
 
   return (
     <Panel title={t('dashboard.whatImWorkingOn')}>
       <div className="text-[13px] space-y-1.5">
+        {!active.length && (
+          <div style={{ color: 'var(--hud-text-dim)' }}>{projects ? t('dashboard.noActiveProjects') : missing(failed)}</div>
+        )}
         {active.map((p: any) => (
           <div key={p.name} className="flex items-center gap-1">
             <span style={{ color: 'var(--hud-primary)' }}>◆</span>
@@ -311,19 +338,21 @@ function WhatRunsWhileYouSleep({ cron }: { cron: any }) {
   )
 }
 
-function HowIThink({ sessions }: { sessions: any }) {
+function HowIThink({ sessions, toolUsage, failed }: { sessions: any; toolUsage: any; failed: boolean }) {
   const { t } = useTranslation()
-  const toolUsage = sessions?.tool_usage || {}
-  const top = Object.entries(toolUsage)
+  const top = Object.entries(toolUsage || {})
     .sort((a: any, b: any) => b[1] - a[1])
     .slice(0, 5) as [string, number][]
-  if (!top.length) return null
+  // Keep its place while loading, but only if there are tool calls to show
+  if (toolUsage ? !top.length : !sessions?.total_tool_calls) return null
 
-  const maxVal = top[0][1]
+  const maxVal = top[0]?.[1]
 
   return (
     <Panel title={t('dashboard.howIThink')}>
-      <div className="text-[13px] space-y-1">
+      {/* Room for five tools */}
+      <div className="text-[13px] space-y-1 min-h-[114px]">
+        {!toolUsage && <div style={{ color: 'var(--hud-text-dim)' }}>{missing(failed)}</div>}
         {top.map(([tool, count]) => {
           const pct = (count / maxVal) * 100
           return (
@@ -448,39 +477,45 @@ function GrowthDelta({ snapshots }: { snapshots: any[] }) {
 
 export default function DashboardPanel() {
   const { t } = useTranslation()
-  const { data } = useApi('/dashboard', 30000)
+  // Two requests: what is quick to read shows the page, the slower rest fills in its places.
+  // The second waits for the first, because running both at once slows the first down.
+  const { data, error, mutate } = useApi('/dashboard/overview', 30000)
+  const { data: details, error: detailsError, mutate: retryDetails } = useApi(data ? '/dashboard/details' : null, 30000)
 
   // Only show loading on initial load, not during background updates
   if (!data) {
     return (
       <Panel title={t('dashboard.title')} className="col-span-full">
-        <div className="glow text-[13px] animate-pulse">{t('dashboard.collecting')}</div>
+        {error
+          ? <LoadFailed onRetry={() => mutate()} />
+          : <div className="glow text-[13px] animate-pulse">{t('dashboard.collecting')}</div>}
       </Panel>
     )
   }
 
-  const { state, health, projects, cron, corrections, snapshots, executive_summary } = data
+  const { state, health, cron, snapshots } = data
   const { memory, user, skills, sessions } = state
+  const failed = !details && !!detailsError
 
   return (
     <>
-      <ExecutiveSummary summary={executive_summary} />
+      <ExecutiveSummary summary={details?.executive_summary} failed={failed} onRetry={() => retryDetails()} />
 
       {/* Row 1: identity + what I know + what I remember */}
       <Panel title={t('dashboard.overview')}>
         <IdentityBlock state={state} health={health} />
         <WhatIKnow sessions={sessions} skills={skills} />
       </Panel>
-      <WhatIRemember memory={memory} user={user} corrections={corrections} sessions={sessions} />
-      <WhatISee health={health} />
+      <WhatIRemember memory={memory} user={user} corrections={details?.corrections} sessions={sessions} failed={failed} />
+      <WhatISee health={health} services={details?.health.services} failed={failed} />
 
       {/* Row 2: learning + working on + sleep */}
       <WhatImLearning skills={skills} />
-      <WhatImWorkingOn projects={projects} />
+      <WhatImWorkingOn projects={details?.projects} failed={failed} />
       <WhatRunsWhileYouSleep cron={cron} />
 
       {/* Row 3: how I think + my rhythm + growth delta */}
-      <HowIThink sessions={sessions} />
+      <HowIThink sessions={sessions} toolUsage={details?.tool_usage} failed={failed} />
       <MyRhythm sessions={sessions} />
       <GrowthDelta snapshots={snapshots || []} />
 

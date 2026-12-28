@@ -48,6 +48,8 @@ Updates in real time via WebSocket. No manual refresh needed.
 
 The server is local-only by default. It rejects cross-site browser requests, untrusted WebSocket origins, and non-loopback host access. To bind it to a trusted LAN deliberately, pass `--host 0.0.0.0 --unsafe-allow-remote`; add each browser origin with `--allowed-origin https://hud.example.test`. Put authentication and TLS in front of the HUD before exposing it beyond a trusted network.
 
+**Live chat answers (optional, Hermes 1.0 or newer).** By default every chat message runs `hermes chat`, which prints its answer only when it is complete. Start the HUD with `HERMES_HUD_CHAT_GATEWAY=1` to keep one local connection to the Hermes gateway open instead: text and tool cards then appear while Hermes works. If the gateway cannot be used, the HUD sends the message with the command as before. The connection closes after five idle minutes.
+
 Native filesystem events are used by default. For NFS, WSL1, VM shares, or bind mounts that do not deliver events reliably, set `HERMES_HUD_FORCE_POLLING=1`.
 
 ## Hermes Replay

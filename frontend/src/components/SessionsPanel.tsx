@@ -4,6 +4,8 @@ import Panel, { Sparkline } from './Panel'
 import MessageBubble from './chat/MessageBubble'
 import { useTranslation } from '../i18n'
 
+const SESSION_ROWS = 15
+
 function sourceColor(source: string) {
   return source === 'telegram' ? 'var(--hud-accent)' : 'var(--hud-primary)'
 }
@@ -135,7 +137,7 @@ function SearchResults({ query, onSelect }: { query: string; onSelect: (id: stri
 
 export default function SessionsPanel() {
   const { t } = useTranslation()
-  const { data, isLoading } = useApi('/sessions', 30000)
+  const { data, isLoading } = useApi(`/sessions?limit=${SESSION_ROWS}`, 30000)
   const [activeTranscript, setActiveTranscript] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [submittedQuery, setSubmittedQuery] = useState('')
@@ -244,7 +246,7 @@ export default function SessionsPanel() {
           <SearchResults query={submittedQuery} onSelect={id => { setActiveTranscript(id); handleClearSearch() }} />
         ) : (
           <div className="space-y-0.5 text-[13px]">
-            {sessions.slice(0, 15).map((s: any) => (
+            {sessions.map((s: any) => (
               <button
                 key={s.id}
                 onClick={() => setActiveTranscript(s.id)}

@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
+import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -12,10 +15,17 @@ logger = logging.getLogger(__name__)
 
 from ..cache import get_cached_or_compute
 from .models import DailyStats, SessionInfo, SessionsState
-from .utils import default_hermes_dir, safe_get
+from .utils import database_signature, default_hermes_dir, safe_get
 
 SESSION_LIST_LIMIT = 500
 TOOL_USAGE_MESSAGE_LIMIT = 10_000
+
+# Every open page asks for the sessions at the moment a change is announced. They
+# share one read. Shorter than the watcher waits before it announces a change, so
+# that the answer to an announcement always contains the change.
+_SHARED_SECONDS = 0.4
+_read_lock = threading.Lock()
+_last_read: dict[str, tuple[list, float, SessionsState]] = {}
 
 
 def _extract_tool_usage(
@@ -152,10 +162,76 @@ def _session_from_row(row: sqlite3.Row) -> SessionInfo:
     )
 
 
+def iter_recent_sessions(
+    conn: sqlite3.Connection, limit: int = SESSION_LIST_LIMIT
+) -> Iterator[SessionInfo]:
+    """Yield user-facing sessions newest first, reading rows only as consumed.
+
+    Compressed sessions are replaced by their live continuation and unparseable
+    rows are skipped; both still count toward ``limit``.
+    """
+    columns = _table_columns(conn.cursor(), "sessions")
+    select = """
+        SELECT id, source, title, started_at, ended_at,
+               message_count, tool_call_count,
+               input_tokens, output_tokens,
+               cache_read_tokens, cache_write_tokens,
+               reasoning_tokens, estimated_cost_usd, model_config,
+               {model},
+               {parent_session_id},
+               {end_reason},
+               {profile_name},
+               {hidden},
+               {pinned},
+               {last_activity_at},
+               {last_activity_description},
+               {handoff_state},
+               {handoff_platform},
+               {billing_provider},
+               {git_branch}
+        FROM sessions
+    """.format(
+        model=_optional_column(columns, "model"),
+        parent_session_id=_optional_column(columns, "parent_session_id"),
+        end_reason=_optional_column(columns, "end_reason"),
+        profile_name=_optional_column(columns, "profile_name"),
+        hidden=_optional_column(columns, "hidden", "0"),
+        pinned=_optional_column(columns, "pinned", "0"),
+        last_activity_at=_optional_column(columns, "last_activity_at"),
+        last_activity_description=_optional_column(
+            columns, "last_activity_description"
+        ),
+        handoff_state=_optional_column(columns, "handoff_state"),
+        handoff_platform=_optional_column(columns, "handoff_platform"),
+        billing_provider=_optional_column(columns, "billing_provider"),
+        git_branch=_optional_column(columns, "git_branch"),
+    )
+    rows = conn.execute(
+        f"{select} WHERE {_human_session_where(columns)}"
+        " ORDER BY started_at DESC LIMIT ?",
+        (limit,),
+    )
+    for row in rows:
+        try:
+            if safe_get(row, "end_reason") == "compression":
+                tip_id = _compression_tip(conn, safe_get(row, "id", ""))
+                if tip_id != safe_get(row, "id", ""):
+                    tip = conn.execute(f"{select} WHERE id = ?", (tip_id,)).fetchone()
+                    if tip:
+                        row = tip
+            session = _session_from_row(row)
+        except Exception:
+            logger.warning("Skipping unparseable session row", exc_info=True)
+            continue
+        yield session
+
+
 def _do_collect_sessions(
-    db_path: str, session_limit: int = SESSION_LIST_LIMIT
+    db_path: str,
+    session_limit: int = SESSION_LIST_LIMIT,
+    totals_only: bool = False,
 ) -> SessionsState:
-    """Actually read sessions from SQLite (internal, uncached)."""
+    """Read all but the tool usage from SQLite (internal, uncached)."""
     sessions: list[SessionInfo] = []
     daily_stats: list[DailyStats] = []
     aggregate_by_source: dict[str, int] = {}
@@ -169,109 +245,8 @@ def _do_collect_sessions(
         columns = _table_columns(cursor, "sessions")
         human_session_where = _human_session_where(columns)
 
-        cursor.execute(
-            """
-            SELECT id, source, title, started_at, ended_at,
-                   message_count, tool_call_count,
-                   input_tokens, output_tokens,
-                   cache_read_tokens, cache_write_tokens,
-                   reasoning_tokens, estimated_cost_usd, model_config,
-                   {model},
-                   {parent_session_id},
-                   {end_reason},
-                   {profile_name},
-                   {hidden},
-                   {pinned},
-                   {last_activity_at},
-                   {last_activity_description},
-                   {handoff_state},
-                   {handoff_platform},
-                   {billing_provider},
-                   {git_branch}
-            FROM sessions
-            WHERE {human_session_where}
-            ORDER BY started_at DESC
-            LIMIT ?
-        """.format(
-                model=_optional_column(columns, "model"),
-                parent_session_id=_optional_column(columns, "parent_session_id"),
-                end_reason=_optional_column(columns, "end_reason"),
-                profile_name=_optional_column(columns, "profile_name"),
-                hidden=_optional_column(columns, "hidden", "0"),
-                pinned=_optional_column(columns, "pinned", "0"),
-                last_activity_at=_optional_column(columns, "last_activity_at"),
-                last_activity_description=_optional_column(
-                    columns, "last_activity_description"
-                ),
-                handoff_state=_optional_column(columns, "handoff_state"),
-                handoff_platform=_optional_column(columns, "handoff_platform"),
-                billing_provider=_optional_column(columns, "billing_provider"),
-                git_branch=_optional_column(columns, "git_branch"),
-                human_session_where=human_session_where,
-            ),
-            (session_limit,),
-        )
-
-        for row in cursor.fetchall():
-            try:
-                if safe_get(row, "end_reason") == "compression":
-                    tip_id = _compression_tip(conn, safe_get(row, "id", ""))
-                    if tip_id != safe_get(row, "id", ""):
-                        tip = conn.execute(
-                            """
-                            SELECT id, source, title, started_at, ended_at,
-                                   message_count, tool_call_count,
-                                   input_tokens, output_tokens,
-                                   cache_read_tokens, cache_write_tokens,
-                                   reasoning_tokens, estimated_cost_usd,
-                                   model_config,
-                                   {model},
-                                   {parent_session_id},
-                                   {end_reason},
-                                   {profile_name},
-                                   {hidden},
-                                   {pinned},
-                                   {last_activity_at},
-                                   {last_activity_description},
-                                   {handoff_state},
-                                   {handoff_platform},
-                                   {billing_provider},
-                                   {git_branch}
-                            FROM sessions
-                            WHERE id = ?
-                            """.format(
-                                model=_optional_column(columns, "model"),
-                                parent_session_id=_optional_column(
-                                    columns, "parent_session_id"
-                                ),
-                                end_reason=_optional_column(columns, "end_reason"),
-                                profile_name=_optional_column(columns, "profile_name"),
-                                hidden=_optional_column(columns, "hidden", "0"),
-                                pinned=_optional_column(columns, "pinned", "0"),
-                                last_activity_at=_optional_column(
-                                    columns, "last_activity_at"
-                                ),
-                                last_activity_description=_optional_column(
-                                    columns, "last_activity_description"
-                                ),
-                                handoff_state=_optional_column(columns, "handoff_state"),
-                                handoff_platform=_optional_column(
-                                    columns, "handoff_platform"
-                                ),
-                                billing_provider=_optional_column(
-                                    columns, "billing_provider"
-                                ),
-                                git_branch=_optional_column(columns, "git_branch"),
-                            ),
-                            (tip_id,),
-                        ).fetchone()
-                        if tip:
-                            row = tip
-
-                sessions.append(_session_from_row(row))
-            except Exception:
-                logger.warning("Skipping unparseable session row", exc_info=True)
-                continue
+        if not totals_only:
+            sessions.extend(iter_recent_sessions(conn, session_limit))
 
         cursor.execute(
             """
@@ -335,23 +310,33 @@ def _do_collect_sessions(
 
         conn.close()
     except Exception:
+        if totals_only:
+            raise  # a failed refresh must not replace good totals with zeros
         logger.warning("Error reading sessions from state.db", exc_info=True)
-
-    # Tool usage
-    tool_usage = _extract_tool_usage(db_path)
 
     return SessionsState(
         sessions=sessions,
         daily_stats=daily_stats,
-        tool_usage=tool_usage,
         aggregate_by_source=aggregate_by_source,
         earliest_started_at=earliest_started_at,
         latest_started_at=latest_started_at,
     )
 
 
+def collect_session_totals(hermes_dir: str | None = None) -> SessionsState:
+    """Collect totals without the session list and tool usage: quick, so not cached."""
+    db_path = Path(default_hermes_dir(hermes_dir)) / "state.db"
+    if not db_path.exists():
+        return SessionsState()
+    return _do_collect_sessions(str(db_path), totals_only=True)
+
+
 def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
-    """Collect session data from state.db (cached, invalidates on db change)."""
+    """Collect session data from state.db.
+
+    Only the tool usage, which takes nearly all the time, is cached. A cached list
+    would hide new sessions: their rows reach state.db itself only later, from its WAL.
+    """
     if hermes_dir is None:
         hermes_dir = default_hermes_dir(hermes_dir)
 
@@ -359,9 +344,18 @@ def collect_sessions(hermes_dir: str | None = None) -> SessionsState:
     if not db_path.exists():
         return SessionsState()
 
-    return get_cached_or_compute(
-        cache_key=f"sessions:{hermes_dir}",
-        compute_fn=lambda: _do_collect_sessions(str(db_path)),
-        file_paths=[db_path],
-        ttl=30,  # 30 second cache even if file unchanged
-    )
+    with _read_lock:
+        signature = database_signature(db_path)
+        if last := _last_read.get(str(db_path)):
+            known, finished, state = last
+            if known == signature and time.monotonic() - finished < _SHARED_SECONDS:
+                return state
+        state = _do_collect_sessions(str(db_path))
+        state.tool_usage = get_cached_or_compute(
+            cache_key=f"sessions:{hermes_dir}",
+            compute_fn=lambda: _extract_tool_usage(str(db_path)),
+            file_paths=[db_path],
+            ttl=30,  # 30 second cache even if file unchanged
+        )
+        _last_read[str(db_path)] = (signature, time.monotonic(), state)
+        return state

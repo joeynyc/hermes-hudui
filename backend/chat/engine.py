@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.collectors.utils import default_hermes_dir, load_yaml
+from .live_tools import LiveTools, row_key, tool_calls
 from .models import (
     ChatSession,
     ComposerState,
@@ -35,54 +36,113 @@ _HEADER_RE = re.compile(r"[╭╰][\s─]*[◉◈●]?\s*(MOTHER|HERMES|hermes)\
 _WARNING_RE = re.compile(r"^⚠")
 
 
-def _emit_tool_events(streamer: "ChatStreamer", hermes_session_id: str) -> None:
-    """Query state.db for tool calls and reasoning from the hermes session and emit SSE events."""
+def _already_shown(
+    row_calls: list[list[tuple[str, str, dict]]],
+    earlier_tools: tuple[tuple[str, str, dict], ...],
+) -> set[tuple[int, int]]:
+    """Return where in ``row_calls`` the calls are that the page already got.
+
+    Some providers use the same ids again in every turn, so the whole call has to
+    match. A plugin can change the arguments that a live card shows, so for a
+    unique id the tool name must still match. If in doubt, replay the call.
+    """
+    found: set[tuple[int, int]] = set()
+    for shown in earlier_tools:
+        same_id = [
+            (r, c)
+            for r, calls in enumerate(row_calls)
+            for c, call in enumerate(calls)
+            if call[0] == shown[0] and (r, c) not in found
+        ]
+        same = [(r, c) for r, c in same_id if row_calls[r][c] == shown]
+        if same:
+            found.add(same[0])
+        elif len(same_id) == 1:
+            r, c = same_id[0]
+            if row_calls[r][c][1] == shown[1]:
+                found.add((r, c))
+    return found
+
+
+def _emit_tool_events(
+    streamer: "ChatStreamer",
+    hermes_session_id: str,
+    delivered_row: tuple[int, float] | None = None,
+    live: LiveTools | None = None,
+    shown_tools: frozenset[str] = frozenset(),
+    earlier_tools: tuple[tuple[str, str, dict], ...] = (),
+) -> None:
+    """Emit the hermes session's tool calls and reasoning after ``delivered_row``.
+
+    That row is only trusted while state.db still holds it for this session.
+    Otherwise the session is new, or the file was recreated and ids started
+    over, and everything is emitted: repeating is better than losing.
+
+    Rows that ``live`` has already shown and calls whose id is in ``shown_tools``
+    are left out. So are ``earlier_tools``, the calls of a stopped turn that the
+    page has, with the reasoning that led only to them.
+    """
+    row_id, timestamp = delivered_row or (None, None)
     db_path = Path(default_hermes_dir()) / "state.db"
     try:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """SELECT tool_calls, reasoning FROM messages
+                """SELECT rowid AS id, timestamp, tool_calls, reasoning
+                   FROM messages
                    WHERE session_id = ?
+                     AND rowid > IFNULL(
+                         (SELECT rowid FROM messages
+                          WHERE rowid = ? AND session_id = ? AND timestamp = ?), 0
+                     )
                      AND (tool_calls IS NOT NULL OR (reasoning IS NOT NULL AND reasoning != ''))
                    ORDER BY timestamp ASC""",
-                (hermes_session_id,),
+                (hermes_session_id, row_id, hermes_session_id, timestamp),
             ).fetchall()
         finally:
             conn.close()
     except Exception:
         return
 
+    if rows:
+        newest = max(rows, key=lambda row: row["id"])
+        streamer.last_row = (newest["id"], newest["timestamp"])
+
     # Emit every distinct reasoning block in timestamp order (interleaved with
     # tool calls), not just the first — multi-step agents write reasoning per
     # message. The set guards against a row's reasoning appearing more than once.
-    emitted_reasoning: set[str] = set()
+    emitted_reasoning: set[str] = live.sent_reasoning if live else set()
+    if live:
+        rows = [row for row in rows if row_key(row) not in live.sent_rows]
+    row_calls = []
     for row in rows:
+        try:
+            row_calls.append(list(tool_calls(row["tool_calls"])) if row["tool_calls"] else [])
+        except Exception:
+            row_calls.append([])
+    already_shown = _already_shown(row_calls, earlier_tools)
+
+    for r, (row, calls) in enumerate(zip(rows, row_calls)):
+        new_calls = [call for c, call in enumerate(calls) if (r, c) not in already_shown]
         reasoning = row["reasoning"]
-        if reasoning and reasoning not in emitted_reasoning:
+        if (
+            reasoning
+            and reasoning not in emitted_reasoning
+            and (new_calls or not calls)
+        ):
             streamer.emit_reasoning(reasoning)
             emitted_reasoning.add(reasoning)
 
-        if row["tool_calls"]:
-            try:
-                calls = json.loads(row["tool_calls"])
-                if not isinstance(calls, list):
-                    calls = [calls]
-                for call in calls:
-                    fn = call.get("function", {})
-                    tool_id = (
-                        call.get("id") or call.get("call_id") or fn.get("name", "tool")
-                    )
-                    name = fn.get("name", "unknown")
-                    try:
-                        args = json.loads(fn.get("arguments", "{}"))
-                    except Exception:
-                        args = {}
-                    streamer.emit_tool_start(tool_id, name, args)
-                    streamer.emit_tool_end(tool_id)
-            except Exception:
-                pass
+        for tool_id, name, args in new_calls:
+            if tool_id not in shown_tools:
+                streamer.emit_tool_start(tool_id, name, args)
+                streamer.emit_tool_end(tool_id)
+
+
+def _squash(text: str) -> str:
+    """Drop white space, in which streamed and final text differ."""
+    return "".join(text.split())
 
 
 class ChatNotAvailableError(Exception):
@@ -115,9 +175,15 @@ class ChatEngine:
         self._run_state: dict[str, dict[str, float | str | bool | None]] = {}
         self._run_history: dict[str, list[dict[str, int | bool | str | None]]] = {}
         self._state_lock = threading.RLock()
+        self._cleanup_lock = threading.Lock()
         self._initialized = True
         self._hermes_path = shutil.which("hermes")
         self._cli_available = self._check_cli()
+        self._gateway = None
+        if os.environ.get("HERMES_HUD_CHAT_GATEWAY") == "1":
+            from .gateway_link import GatewayLink  # not loaded unless asked for
+
+            self._gateway = GatewayLink(self._hermes_path)
 
     def _check_cli(self) -> bool:
         """Check if hermes CLI is available."""
@@ -161,16 +227,23 @@ class ChatEngine:
         return "unknown"
 
     def create_session(
-        self, profile: Optional[str] = None, model: Optional[str] = None
+        self,
+        profile: Optional[str] = None,
+        model: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> ChatSession:
-        """Create a new chat session."""
+        """Create a new chat session.
+
+        A page passes the ``session_id`` of a chat it still has the history of,
+        to get it back after a server restart. If it exists it is returned as is.
+        """
         if not self._cli_available:
             raise ChatNotAvailableError(
                 "Hermes CLI not available. Run: pip install 'hermes-hudui[chat]'  "
                 "(quotes required in zsh)"
             )
 
-        session_id = str(uuid.uuid4())[:8]
+        session_id = session_id or str(uuid.uuid4())[:8]
 
         session = ChatSession(
             id=session_id,
@@ -180,9 +253,7 @@ class ChatEngine:
             backend_type="cli",
         )
         with self._state_lock:
-            self._sessions[session_id] = session
-
-        return session
+            return self._sessions.setdefault(session_id, session)
 
     def get_session(self, session_id: str) -> Optional[ChatSession]:
         """Get session by ID."""
@@ -191,6 +262,8 @@ class ChatEngine:
 
     def list_sessions(self) -> list[ChatSession]:
         """List all active sessions."""
+        if self._gateway and self._cli_available:
+            self._gateway.warm()  # the Chat tab was opened
         with self._state_lock:
             return list(self._sessions.values())
 
@@ -275,6 +348,7 @@ class ChatEngine:
             previous_streamer.stop()
         if previous_process:
             self._terminate_process(previous_process)
+        earlier_tools = tuple(session.shown_tools)
 
         # Build command: hermes chat -q "message" -Q (quiet mode)
         cmd = [self._hermes_path, "chat", "-q", content, "-Q"]
@@ -307,13 +381,26 @@ class ChatEngine:
             return m.group(1).strip() if m else None
 
         def run_subprocess():
+            if (
+                self._gateway
+                and not session.profile
+                and not session.model
+                and self._run_on_gateway(
+                    session, content, streamer, run_id, earlier_tools
+                )
+            ):
+                return
             process: subprocess.Popen | None = None
+            live_tools = LiveTools(
+                streamer, Path(default_hermes_dir()), content, session.hermes_session_id
+            )
             try:
                 process = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=os.path.expanduser("~"),
+                    env=live_tools.env,
                 )
                 with self._state_lock:
                     owns_run = (
@@ -326,6 +413,7 @@ class ChatEngine:
                 if not owns_run:
                     self._terminate_process(process)
                     return
+                live_tools.start()
                 self._update_run_state(
                     session_id,
                     run_id,
@@ -388,6 +476,8 @@ class ChatEngine:
                     if not started_content and not stripped:
                         return
 
+                    if not started_content:
+                        live_tools.stop()  # the cards go above the answer
                     started_content = True
                     with self._state_lock:
                         state = self._run_state.get(session_id)
@@ -422,6 +512,7 @@ class ChatEngine:
 
                 process.wait()
                 stderr_thread.join(timeout=2)
+                live_tools.stop()
 
                 hermes_session_id = (
                     captured_session_id[0] if captured_session_id else None
@@ -436,7 +527,13 @@ class ChatEngine:
                     self._update_run_state(
                         session_id, run_id, status="finalizing_tools"
                     )
-                    _emit_tool_events(streamer, hermes_session_id)
+                    _emit_tool_events(
+                        streamer,
+                        hermes_session_id,
+                        session.delivered_row,
+                        live=live_tools,
+                        earlier_tools=earlier_tools,
+                    )
 
                 if process.returncode != 0:
                     self._update_run_state(session_id, run_id, status="error")
@@ -453,6 +550,7 @@ class ChatEngine:
                 self._update_run_state(session_id, run_id, status="error")
                 streamer.emit_error(f"Failed to run hermes: {e}")
             finally:
+                live_tools.stop()
                 with self._state_lock:
                     state = self._run_state.get(session_id)
                     if state and state.get("run_id") == run_id:
@@ -469,6 +567,138 @@ class ChatEngine:
         threading.Thread(target=run_subprocess, daemon=True).start()
 
         return streamer
+
+    def _run_on_gateway(
+        self,
+        session: ChatSession,
+        content: str,
+        streamer: ChatStreamer,
+        run_id: str,
+        earlier_tools: tuple[tuple[str, str, dict], ...],
+    ) -> bool:
+        """Run a message over the open gateway connection instead of a new process.
+
+        Returns False if Hermes never got it, so that the command can send it.
+        """
+        from .gateway_link import GatewayTurn, Lost, NotSent
+
+        turn = GatewayTurn(self._gateway, session.hermes_session_id)
+        with self._state_lock:
+            if self._streamers.get(session.id) is not streamer:
+                return True  # stopped or replaced before it began
+            self._processes[session.id] = turn
+
+        texts: list[str] = []  # the text blocks shown since the last tool call
+        block_open = False
+        tools: set[str] = set()
+        handled = True
+        status = "error"
+
+        def on_session(hermes_session_id: str) -> None:
+            with self._state_lock:
+                session.hermes_session_id = hermes_session_id
+
+        def on_sent() -> None:
+            self._update_run_state(
+                session.id,
+                run_id,
+                process_started_at=time.monotonic(),
+                status="connecting_model",
+            )
+
+        def note_text() -> None:
+            with self._state_lock:
+                state = self._run_state.get(session.id) or {}
+                if state.get("run_id") == run_id:
+                    state["first_token_at"] = state["first_token_at"] or time.monotonic()
+                    state["status"] = "streaming"
+
+        def on_event(kind: str, payload: dict) -> None:
+            nonlocal block_open
+            if kind == "message.delta" and (text := payload.get("text")):
+                note_text()
+                if not block_open:
+                    block_open = True
+                    streamer._close_text_block()
+                    texts.append("")
+                texts[-1] += text
+                streamer.emit_token(text)
+            elif kind in ("message.delta", "message.interim"):
+                block_open = False  # Hermes ended this block; more text is a new one
+            elif kind == "tool.start":
+                block_open = False
+                texts.clear()
+                tools.add(payload["tool_call_id"])
+                streamer.emit_tool_start(
+                    payload["tool_call_id"], payload["tool_name"], payload.get("args") or {}
+                )
+            elif kind == "tool.complete" and payload["tool_call_id"] in tools:
+                # The start can be lost with a connection. The page rejects an end
+                # without one, and the whole call follows from state.db.
+                streamer.emit_tool_end(payload["tool_call_id"])
+
+        try:
+            end, result = turn.run(content, on_session, on_sent, on_event)
+            failed = end.get("outcome") != "completed" or result.get("completed") is False
+            answer = result.get("final_response") or ""
+            if not failed or answer:
+                answer = end.get("text") or answer
+            if answer.strip() and not end.get("response_reused"):
+                note_text()
+                streamed = [_squash("".join(texts)), *map(_squash, texts[-1:])]
+                if not texts:
+                    streamer._close_text_block()
+                    streamer.emit_token(answer)
+                elif _squash(answer) not in streamed:
+                    # Hermes began again after the model's stream broke, or a plugin
+                    # changed the answer: what was streamed is not the answer.
+                    streamer.replace_text(answer)
+            if turn.session_id and not streamer._stopped.is_set():
+                self._update_run_state(session.id, run_id, status="finalizing_tools")
+                _emit_tool_events(
+                    streamer,
+                    turn.session_id,
+                    session.delivered_row,
+                    shown_tools=frozenset(tools),
+                    earlier_tools=earlier_tools,
+                )
+            if failed:
+                detail = result.get("error") or end.get("warning") or end.get("text")
+                streamer.emit_error(
+                    "CLI error: " + str(detail or "Hermes did not finish this message")
+                )
+            else:
+                status = "complete"
+                streamer.emit_done()
+        except NotSent:
+            handled = streamer._stopped.is_set()
+        except Lost:
+            streamer.emit_error(
+                "The connection to Hermes was lost. Hermes may still finish this "
+                "message, so check before you send it again."
+            )
+        except Exception as e:
+            if turn.sending:
+                streamer.emit_error(f"Failed to follow Hermes: {e}")
+            else:
+                handled = False
+        finally:
+            with self._state_lock:
+                if self._processes.get(session.id) is turn:
+                    self._processes.pop(session.id)
+                if handled:
+                    if not streamer._stopped.is_set() and self._update_run_state(
+                        session.id, run_id, status=status, finished_at=time.monotonic()
+                    ):
+                        self._record_run_history_locked(session.id)
+                    if self._streamers.get(session.id) is streamer:
+                        self._streamers.pop(session.id)
+        return handled
+
+    def owns_run(self, session_id: str, streamer: ChatStreamer) -> bool:
+        """Return whether this streamer's run is still the session's active one."""
+        with self._state_lock:
+            return self._streamers.get(session_id) is streamer
 
     def cancel_stream(
         self, session_id: str, expected_streamer: ChatStreamer | None = None
@@ -619,11 +849,16 @@ class ChatEngine:
         )
 
     def cleanup_all(self) -> None:
-        """Clean up all sessions."""
-        with self._state_lock:
-            session_ids = list(self._sessions)
-        for session_id in session_ids:
-            self.end_session(session_id)
+        """Clean up all sessions, first waiting for a cleanup already under way."""
+        with self._cleanup_lock:
+            with self._state_lock:
+                session_ids = list(self._sessions)
+                # Not stop(): that would drop the error before the page reads it.
+                for streamer in self._streamers.values():
+                    streamer.emit_error("The HUD server was stopped")
+                self._streamers.clear()
+            for session_id in session_ids:
+                self.end_session(session_id)
 
 
 # Global engine instance

@@ -23,6 +23,8 @@ class ChatStreamer:
         self._current_tools: dict[str, ToolCall] = {}
         self._text_started: bool = False
         self._reasoning_count: int = 0
+        # (id, timestamp) of the newest state.db row on this stream
+        self.last_row: tuple[int, float] | None = None
 
     def emit(self, event: StreamingEvent) -> None:
         """Queue an event for streaming."""
@@ -42,6 +44,12 @@ class ChatStreamer:
             self._text_started = True
             self.emit(StreamingEvent(type="text-start", data={"id": "t0"}))
         self.emit(StreamingEvent(type="text-delta", data={"id": "t0", "delta": token}))
+
+    def replace_text(self, text: str) -> None:
+        """Show ``text`` instead of all text since the last tool call."""
+        self._close_text_block()
+        self.emit(StreamingEvent(type="data-replaced", data={"data": True}))
+        self.emit_token(text)
 
     def emit_tool_start(self, tool_id: str, name: str, arguments: dict) -> None:
         """Emit tool call start."""
