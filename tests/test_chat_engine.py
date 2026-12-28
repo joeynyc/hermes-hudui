@@ -737,6 +737,33 @@ def test_card_of_a_stopped_turn_does_not_come_again(monkeypatch, tmp_path):
     chat.run(scenario)
 
 
+def test_stopped_card_does_not_hide_another_tool_with_the_same_id(monkeypatch, tmp_path):
+    chat = ToolChat(monkeypatch, tmp_path)
+
+    async def scenario():
+        await chat.open()
+        streamer = chat.engine._streamers[chat.session.id]
+        streamer.emit_tool_start("a", "other", {})
+        await chat.until(lambda: b"tool-input-available" in chat.sent[-1]["body"])
+        chat.api.cancel_stream(chat.session.id)
+        assert await chat.finish() == ["a"]
+
+        # Stop preceded the CLI's session id. Only the new call is in this history.
+        assert chat.session.hermes_session_id is None
+        await chat.open()
+        with sqlite3.connect(chat.db) as db:
+            call = {"id": "a", "function": {"name": "f"}}
+            db.execute(
+                "INSERT INTO messages VALUES (?, ?, ?, ?)",
+                ("hermes-kept", json.dumps([call]), "new thought", 1),
+            )
+        assert await chat.finish() == ["a"]
+        assert b"new thought" in b"".join(m.get("body", b"") for m in chat.sent)
+        assert await chat.turn() == []
+
+    chat.run(scenario)
+
+
 @pytest.mark.parametrize(
     "saved, shown, thoughts, commands",
     [
