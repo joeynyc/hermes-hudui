@@ -43,8 +43,8 @@ def _already_shown(
     """Return where in ``row_calls`` the calls are that the page already got.
 
     Some providers use the same ids again in every turn, so the whole call has to
-    match. A plugin can change the arguments that a live card shows, so an id that
-    occurs once will do as well. If in doubt the call counts as not shown.
+    match. A plugin can change the arguments that a live card shows, so for a
+    unique id the tool name must still match. If in doubt, replay the call.
     """
     found: set[tuple[int, int]] = set()
     for shown in earlier_tools:
@@ -55,8 +55,12 @@ def _already_shown(
             if call[0] == shown[0] and (r, c) not in found
         ]
         same = [(r, c) for r, c in same_id if row_calls[r][c] == shown]
-        if same or len(same_id) == 1:
-            found.add((same or same_id)[0])
+        if same:
+            found.add(same[0])
+        elif len(same_id) == 1:
+            r, c = same_id[0]
+            if row_calls[r][c][1] == shown[1]:
+                found.add((r, c))
     return found
 
 
